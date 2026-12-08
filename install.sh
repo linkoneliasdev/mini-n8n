@@ -3,16 +3,58 @@
 #  mini-n8n - instalador para VPS Ubuntu/Debian (sem Docker)
 #  Instala: Node.js 22, PostgreSQL, PM2, Nginx e SSL grátis (Let's Encrypt)
 #
-#  Uso (como root, dentro da pasta do projeto):
+#  Instalação direto do GitHub (em uma VPS limpa, como root):
+#     curl -fsSL https://raw.githubusercontent.com/linkoneliasdev/mini-n8n/main/install.sh | sudo bash
+#     curl -fsSL https://raw.githubusercontent.com/linkoneliasdev/mini-n8n/main/install.sh | sudo bash -s -- flows.meudominio.com voce@email.com
+#  ou baixando o arquivo:
+#     wget https://raw.githubusercontent.com/linkoneliasdev/mini-n8n/main/install.sh && sudo bash install.sh
+#
+#  Uso dentro da pasta do projeto:
 #     sudo bash install.sh                       # pergunta domínio e e-mail
 #     sudo bash install.sh flows.meudominio.com voce@email.com
 #     SKIP_SSL=1 sudo bash install.sh flows.meudominio.com   # sem HTTPS
 #
+#  Opções: INSTALL_DIR=/var/www/mini-n8n  REPO_URL=...  BRANCH=main
 #  Antes: aponte o DNS (registro A) do domínio para o IP da VPS.
+#  Depois, para atualizar: botão "Atualizar" no painel ou  sudo bash /var/www/mini-n8n/update.sh
 # =====================================================================
 set -euo pipefail
 
-APP_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_URL="${REPO_URL:-https://github.com/linkoneliasdev/mini-n8n.git}"
+INSTALL_DIR="${INSTALL_DIR:-/var/www/mini-n8n}"
+BRANCH="${BRANCH:-main}"
+
+# Modo "download": o script foi executado fora do projeto (via curl | bash ou baixado sozinho).
+# Baixa o sistema do GitHub em $INSTALL_DIR e continua a instalação com o install.sh de lá.
+bootstrap() {
+  if [ "$(id -u)" -ne 0 ]; then echo "Execute como root (sudo)."; exit 1; fi
+  command -v apt-get >/dev/null || { echo "Este instalador suporta apenas Ubuntu/Debian."; exit 1; }
+  if [ -d "$INSTALL_DIR/.git" ]; then
+    echo "O mini-n8n já está instalado em $INSTALL_DIR."
+    echo "Para atualizar: botão 'Atualizar' no painel ou  sudo bash $INSTALL_DIR/update.sh"
+    echo "Para reconfigurar (domínio/SSL):  sudo bash $INSTALL_DIR/install.sh"
+    exit 0
+  fi
+  if [ -e "$INSTALL_DIR" ] && [ -n "$(ls -A "$INSTALL_DIR" 2>/dev/null)" ]; then
+    echo "A pasta $INSTALL_DIR já existe e não está vazia. Use INSTALL_DIR=/outro/caminho."; exit 1
+  fi
+  echo "==> Baixando o mini-n8n de $REPO_URL"
+  if ! command -v git >/dev/null; then
+    apt-get update -y && apt-get install -y git ca-certificates
+  fi
+  mkdir -p "$(dirname "$INSTALL_DIR")"
+  git clone --branch "$BRANCH" "$REPO_URL" "$INSTALL_DIR"
+  # via "curl | bash" a entrada padrão é o próprio script: as perguntas precisam vir do terminal
+  if [ -r /dev/tty ] && [ -t 1 ]; then
+    exec bash "$INSTALL_DIR/install.sh" "$@" < /dev/tty
+  fi
+  exec bash "$INSTALL_DIR/install.sh" "$@"
+}
+
+SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-.}")" 2>/dev/null && pwd || echo "")"
+if [ -z "${BASH_SOURCE[0]:-}" ] || [ ! -f "$SELF_DIR/src/server.js" ]; then bootstrap "$@"; exit $?; fi
+
+APP_DIR="$SELF_DIR"
 APP_NAME="mini-n8n"
 APP_PORT_INTERNAL="${APP_PORT_INTERNAL:-3000}"
 

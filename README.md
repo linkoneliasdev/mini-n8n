@@ -65,15 +65,25 @@ Em JSON, use entre aspas: `{"dados": "{{ $json.body }}"}` → vira um objeto de 
 
 ## Instalação
 
+> **Guia completo, passo a passo (instalar, atualizar, publicar versões): [docs/INSTALACAO.md](docs/INSTALACAO.md)**
+
 ### Opção 1: VPS (Ubuntu/Debian), sem Docker (recomendado para produção)
 
 1. Aponte o domínio (registro **A** no DNS) para o IP da VPS.
-2. Envie o projeto para a VPS (git clone, scp, sftp...), ex: `/var/www/mini-n8n`.
-3. Rode:
+2. Na VPS, rode **um único comando** (baixa o sistema do GitHub em `/var/www/mini-n8n` e instala tudo):
 
 ```bash
-cd /var/www/mini-n8n
-sudo bash install.sh flows.seudominio.com seu@email.com
+curl -fsSL https://raw.githubusercontent.com/linkoneliasdev/mini-n8n/main/install.sh | sudo bash
+```
+
+Ele pergunta o domínio e o e-mail. Para não perguntar nada:
+`curl -fsSL https://raw.githubusercontent.com/linkoneliasdev/mini-n8n/main/install.sh | sudo bash -s -- flows.seudominio.com seu@email.com`
+
+Prefere baixar o instalador e rodar?
+
+```bash
+wget https://raw.githubusercontent.com/linkoneliasdev/mini-n8n/main/install.sh
+sudo bash install.sh
 ```
 
 O script instala e configura **Node 22, PostgreSQL, PM2, Nginx e SSL (Let's Encrypt)**, cria o banco
@@ -125,7 +135,13 @@ O código vem do repositório git; os **dados do cliente nunca estão no git**:
 fluxos, execuções e variáveis ficam no Postgres, e as configurações no `.env` (ignorado pelo git).
 Por isso trocar o código não apaga nada.
 
-### No servidor do cliente
+### Pelo painel
+
+No topo do painel aparece a versão instalada. Quando houver versão nova, surge o botão
+**Atualização disponível**: ele mostra o que mudou e, ao clicar em **Atualizar agora**, roda o
+`update.sh` no servidor, mostra o log ao vivo e recarrega o painel quando o sistema volta.
+
+### Pelo terminal
 
 ```bash
 cd /var/www/mini-n8n
@@ -143,8 +159,7 @@ O `update.sh`:
 5. reinicia (PM2 ou systemd) e confere `GET /health`;
 6. se o app não subir, **volta sozinho para a versão anterior**.
 
-Restaurar um backup do banco manualmente:
-`pg_restore --clean --if-exists --no-owner -d mini_n8n backups/db-AAAAMMDD-HHMMSS-xxxxxxx.dump`
+Restaurar um backup do banco: veja [docs/INSTALACAO.md](docs/INSTALACAO.md#restaurar-um-backup-do-banco).
 
 ### No seu lado (publicando uma correção)
 
@@ -159,18 +174,13 @@ git push --follow-tags         # pronto: o cliente já pode rodar o update.sh
 **Nunca edite uma migration já publicada.** Prefira mudanças que não quebram a versão anterior
 (adicionar coluna/tabela em vez de renomear/apagar), assim o rollback automático continua seguro.
 
-### Primeira instalação com suporte a update
-
-```bash
-git clone https://github.com/SEU_USUARIO/mini-n8n.git /var/www/mini-n8n   # repositório privado: use um deploy key / token de leitura
-cd /var/www/mini-n8n && sudo bash install.sh flows.cliente.com email@cliente.com
-```
+### Instalação antiga sem git
 
 Cliente que recebeu o projeto **sem git** (zip/scp)? Converta sem perder nada:
 
 ```bash
 cd /var/www/mini-n8n
-git init -q && git remote add origin https://github.com/SEU_USUARIO/mini-n8n.git
+git init -q && git remote add origin https://github.com/linkoneliasdev/mini-n8n.git
 git fetch origin main && git reset --hard origin/main    # .env e banco não são tocados
 sudo bash update.sh
 ```

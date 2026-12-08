@@ -38,14 +38,25 @@ main() {
   cd "$APP_DIR"
 
   # ------------------------------------------------------------ trava (evita 2 updates juntos)
-  exec 9>"$APP_DIR/.update.lock"
+  STATE_DIR="$APP_DIR/.update"
+  mkdir -p "$STATE_DIR"
+  exec 9>"$STATE_DIR/lock"
   if ! flock -n 9; then red "Já existe um update em andamento."; exit 1; fi
+
+  # log (lido pelo painel) + status em .update/state.json
+  if [ "$CHECK_ONLY" -eq 0 ]; then
+    exec > >(tee "$STATE_DIR/update.log") 2>&1
+    FROM=""; TO=""
+    set_state running
+    trap 'on_exit $?' EXIT
+  fi
 
   # ------------------------------------------------------------ pré-requisitos
   command -v git >/dev/null || { red "git não está instalado (apt-get install -y git)"; exit 1; }
   [ -d .git ] || { red "Esta pasta não é um repositório git. Veja 'Atualizações' no README."; exit 1; }
   [ -f .env ] || { red "Arquivo .env não encontrado em $APP_DIR"; exit 1; }
-  git config --global --add safe.directory "$APP_DIR" >/dev/null 2>&1 || true
+  git config --global --get-all safe.directory 2>/dev/null | grep -qxF "$APP_DIR" \
+    || git config --global --add safe.directory "$APP_DIR" >/dev/null 2>&1 || true
 
   # ------------------------------------------------------------ busca a versão nova
   green "==> Buscando atualizações"
@@ -61,7 +72,12 @@ main() {
 
   echo " Versão atual: $(describe "$CURRENT")"
   echo " Versão nova:  $(describe "$TARGET")"
-  if [ "$CURRENT" = "$TARGET" ]; then green "Já está na versão mais recente."; exit 0; fi
+  FROM="$(describe_short "$CURRENT")"; TO="$(describe_short "$TARGET")"
+  if [ "$CURRENT" = "$TARGET" ]; then
+    green "Já está na versão mais recente."
+    [ "$CHECK_ONLY" -eq 0 ] && set_state uptodate
+    exit 0
+  fi
 
   echo; yellow "Mudanças:"
   if git merge-base --is-ancestor "$CURRENT" "$TARGET"; then
@@ -94,7 +110,16 @@ main() {
     green "==> Backup do banco"
     command -v pg_dump >/dev/null || { red "pg_dump não encontrado (apt-get install -y postgresql-client). Use SKIP_BACKUP=1 para pular."; exit 1; }
     load_db_env
-    pg_dump --format=custom --no-owner --file="backups/db-$STAMP.dump" "${PG_ARGS[@]}"
+    # usa o pg_dump mais novo instalado (precisa ser >= versão do servidor Postgres)
+    local PG_DUMP; PG_DUMP="$(ls -1d /usr/lib/postgresql/*/bin/pg_dump 2>/dev/null | sort -V | tail -1)"
+    PG_DUMP="${PG_DUMP:-pg_dump}"
+    if ! "$PG_DUMP" --format=custom --no-owner --file="backups/db-$STAMP.dump" "${PG_ARGS[@]}"; then
+      rm -f "backups/db-$STAMP.dump"
+      red "Não foi possível fazer o backup do banco; a atualização foi cancelada e nada foi alterado."
+      red "Se o erro for 'version mismatch', instale o cliente do Postgres na mesma versão do servidor"
+      red "(ex: apt-get install -y postgresql-client-16) ou, por sua conta e risco, rode: sudo SKIP_BACKUP=1 bash update.sh"
+      exit 1
+    fi
     chmod 600 "backups/db-$STAMP.dump"
     echo " backups/db-$STAMP.dump ($(du -h "backups/db-$STAMP.dump" | cut -f1))"
     # remove os mais antigos
@@ -118,6 +143,7 @@ main() {
     green "================================================================"
     green " Atualizado para $(describe "$TARGET")"
     green "================================================================"
+    set_state success
     exit 0
   fi
 
@@ -128,12 +154,14 @@ main() {
   restart_app
   if wait_healthy; then
     yellow "Versão anterior restaurada e funcionando: $(describe "$CURRENT")"
+    set_state rolled_back
   else
     red "A versão anterior também não subiu. Veja: pm2 logs $APP_NAME"
+    set_state failed
   fi
   if [ -f "backups/db-$STAMP.dump" ]; then
     yellow "Se precisar restaurar o banco como estava antes do update:"
-    yellow "  pg_restore --clean --if-exists --no-owner -d <banco> backups/db-$STAMP.dump"
+    yellow "  veja 'Restaurar um backup do banco' em docs/INSTALACAO.md (arquivo: backups/db-$STAMP.dump)"
   fi
   exit 1
 }
@@ -142,6 +170,22 @@ main() {
 green()  { echo -e "\e[32m$*\e[0m"; }
 yellow() { echo -e "\e[33m$*\e[0m"; }
 red()    { echo -e "\e[31m$*\e[0m" >&2; }
+
+describe_short() { git describe --tags --always "$1" 2>/dev/null || git rev-parse --short "$1"; }
+
+set_state() { # grava o status para o painel: running | success | failed | rolled_back | uptodate
+  printf '{"state":"%s","id":"%s","from":"%s","to":"%s","at":"%s"}\n' \
+    "$1" "${UPDATE_ID:-cli}" "${FROM:-}" "${TO:-}" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$STATE_DIR/state.json.tmp"
+  mv -f "$STATE_DIR/state.json.tmp" "$STATE_DIR/state.json"
+  CUR_STATE="$1"
+}
+
+on_exit() { # erro inesperado no meio do caminho (set -e): marca como falha
+  if [ "${CUR_STATE:-}" = "running" ]; then
+    red "Update interrompido por erro (código $1)."
+    set_state failed
+  fi
+}
 
 describe() { # versão legível de um commit: tag mais próxima + hash + data
   local d; d="$(git describe --tags --always "$1" 2>/dev/null || git rev-parse --short "$1")"
@@ -200,7 +244,7 @@ restart_app() {
 }
 
 wait_healthy() { # espera o /health responder ok (até ~60s; o app tenta o banco por 30s)
-  local port; port="$(env_get PORT)"; port="${port:-3000}"
+  local port; port="${PORT:-$(env_get PORT)}"; port="${port:-3000}"
   local i
   for i in $(seq 1 30); do
     sleep 2

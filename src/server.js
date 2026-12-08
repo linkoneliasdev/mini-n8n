@@ -152,6 +152,12 @@ async function getWf(id) {
 
 api.get('/config', (req, res) => res.json({ publicUrl: config.publicUrl, webhookBase: config.webhookBase }));
 
+// ----------------------------------------------------------------- atualização pelo painel
+const updater = require('./updater');
+api.get('/update', wrap(async (req, res) => res.json(await updater.check(req.query.refresh === '1'))));
+api.get('/update/status', wrap(async (req, res) => res.json(await updater.status())));
+api.post('/update', wrap(async (req, res) => res.json(await updater.start())));
+
 api.get('/workflows', wrap(async (req, res) => {
   const { rows } = await db.query(`
     SELECT w.id, w.name, w.active, w.webhook_token, w.created_at, w.updated_at,
