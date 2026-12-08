@@ -1,0 +1,76 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>mini-n8n · Fluxos</title>
+  <link rel="stylesheet" href="/vendor/bootstrap/css/bootstrap.min.css">
+  <link rel="stylesheet" href="/vendor/bootstrap-icons/bootstrap-icons.min.css">
+  <link rel="stylesheet" href="/css/app.css">
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+</head>
+<body>
+<nav class="navbar navbar-dark bg-dark">
+  <div class="container">
+    <a class="navbar-brand fw-bold" href="/"><i class="bi bi-diagram-3-fill"></i> mini-n8n</a>
+    <span class="navbar-text small text-secondary" id="baseUrl"></span>
+  </div>
+</nav>
+
+<div class="container py-4">
+  <ul class="nav nav-tabs mb-3">
+    <li class="nav-item"><button class="nav-link active" data-bs-toggle="tab" data-bs-target="#tabFlows"><i class="bi bi-diagram-3"></i> Fluxos</button></li>
+    <li class="nav-item"><button class="nav-link" data-bs-toggle="tab" data-bs-target="#tabVars"><i class="bi bi-braces"></i> Variáveis globais</button></li>
+  </ul>
+
+  <div class="tab-content">
+    <!-- FLUXOS -->
+    <div class="tab-pane fade show active" id="tabFlows">
+      <div class="d-flex gap-2 mb-3">
+        <input type="text" class="form-control" id="search" placeholder="Buscar fluxo..." style="max-width:300px">
+        <div class="ms-auto d-flex gap-2">
+          <label class="btn btn-outline-secondary mb-0"><i class="bi bi-upload"></i> Importar
+            <input type="file" id="importFile" accept=".json" hidden>
+          </label>
+          <button class="btn btn-primary" id="btnNew"><i class="bi bi-plus-lg"></i> Novo fluxo</button>
+        </div>
+      </div>
+      <div class="card shadow-sm">
+        <div class="table-responsive">
+          <table class="table table-hover align-middle mb-0">
+            <thead class="table-light">
+              <tr><th>Nome</th><th>Webhook</th><th class="text-center">Ativo</th><th class="text-center">Execuções</th><th>Atualizado</th><th class="text-end">Ações</th></tr>
+            </thead>
+            <tbody id="flowRows"><tr><td colspan="6" class="text-center text-muted py-4">Carregando...</td></tr></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+
+    <!-- VARIÁVEIS -->
+    <div class="tab-pane fade" id="tabVars">
+      <div class="alert alert-light border small">
+        Variáveis globais ficam disponíveis em todos os fluxos como <code>{{ $vars.NOME }}</code>.
+        Ótimo para tokens de API, URLs base, IDs de instância etc. Valores em JSON são convertidos em objeto automaticamente.
+      </div>
+      <form class="row g-2 mb-3" id="varForm">
+        <div class="col-md-3"><input class="form-control mono" name="key" placeholder="NOME_DA_VARIAVEL" required></div>
+        <div class="col-md-7"><input class="form-control mono" name="value" placeholder="valor"></div>
+        <div class="col-md-2 d-grid"><button class="btn btn-success"><i class="bi bi-plus-lg"></i> Salvar</button></div>
+      </form>
+      <div class="card shadow-sm">
+        <table class="table align-middle mb-0">
+          <thead class="table-light"><tr><th style="width:25%">Nome</th><th>Valor</th><th style="width:170px">Atualizado</th><th style="width:100px"></th></tr></thead>
+          <tbody id="varRows"></tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script src="/vendor/jquery/jquery.min.js"></script>
+<script src="/vendor/bootstrap/js/bootstrap.bundle.min.js"></script>
+<script src="/js/common.js"></script>
+<script src="/js/index.js"></script>
+</body>
+</html>

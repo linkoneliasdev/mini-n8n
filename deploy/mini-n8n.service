@@ -1,0 +1,19 @@
+# Alternativa ao PM2: serviço systemd.
+# 1) ajuste WorkingDirectory e User
+# 2) cp deploy/mini-n8n.service /etc/systemd/system/
+# 3) systemctl daemon-reload && systemctl enable --now mini-n8n
+[Unit]
+Description=mini-n8n
+After=network.target postgresql.service
+
+[Service]
+Type=simple
+User=www-data
+WorkingDirectory=/var/www/mini-n8n
+ExecStart=/usr/bin/node src/server.js
+Restart=always
+RestartSec=3
+Environment=NODE_ENV=production
+
+[Install]
+WantedBy=multi-user.target

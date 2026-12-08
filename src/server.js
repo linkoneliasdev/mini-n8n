@@ -1,0 +1,319 @@
+const path = require('path');
+const crypto = require('crypto');
+const express = require('express');
+const config = require('./config');
+const db = require('./db');
+const engine = require('./engine');
+
+const app = express();
+app.set('trust proxy', true);
+app.disable('x-powered-by');
+
+// ----------------------------------------------------------------- body do webhook
+// Lê o corpo cru e interpreta conforme o content-type, sem nunca falhar
+// (JSON inválido chega como texto em $json.body).
+const rawBody = express.raw({ type: () => true, limit: '10mb' });
+function parseWebhookBody(req) {
+  const buf = Buffer.isBuffer(req.body) ? req.body : null;
+  if (!buf || !buf.length) return {};
+  const text = buf.toString('utf8');
+  const ct = String(req.headers['content-type'] || '').toLowerCase();
+  if (ct.includes('application/x-www-form-urlencoded')) {
+    const out = {};
+    for (const [k, v] of new URLSearchParams(text)) {
+      if (k in out) out[k] = [].concat(out[k], v); else out[k] = v;
+    }
+    return out;
+  }
+  if (ct.includes('json') || /^\s*[\[{]/.test(text)) {
+    try { return JSON.parse(text); } catch (_) { return text; }
+  }
+  if (ct.startsWith('text/') || ct.includes('xml') || !ct) return text;
+  return { _binary: true, contentType: ct, size: buf.length, base64: buf.toString('base64') };
+}
+
+const newToken = () => crypto.randomBytes(12).toString('hex');
+const TOKEN_RE = /^[A-Za-z0-9_-]{3,100}$/;
+
+// ================================================================= WEBHOOK (público)
+async function handleWebhook(req, res) {
+  try {
+    const { rows } = await db.query('SELECT * FROM workflows WHERE webhook_token = $1', [req.params.token]);
+    const wf = rows[0];
+    if (!wf) return res.status(404).json({ error: 'Webhook não encontrado' });
+    if (!wf.active) return res.status(404).json({ error: 'Fluxo inativo' });
+
+    const triggerData = {
+      method: req.method,
+      path: req.params[0] || '',
+      headers: req.headers,
+      query: req.query,
+      body: parseWebhookBody(req),
+      ip: req.ip,
+      receivedAt: new Date().toISOString(),
+    };
+
+    const trigger = (wf.nodes || []).find((n) => n.type === 'webhook') || { params: {} };
+    const tp = trigger.params || {};
+    if (tp.method && tp.method !== 'ANY' && tp.method !== req.method) {
+      return res.status(405).json({ error: `Método ${req.method} não permitido. Use ${tp.method}.` });
+    }
+
+    const exec = await engine.start(wf, triggerData, 'webhook');
+    await answer(res, exec, tp.responseMode || 'respondNode', tp);
+  } catch (err) {
+    console.error('[webhook]', err);
+    if (!res.headersSent) res.status(500).json({ error: err.message });
+  }
+}
+
+/** Decide quando e o que responder ao chamador do webhook. */
+async function answer(res, exec, mode, tp) {
+  const send = (r) => {
+    if (res.headersSent) return;
+    const status = r.status || 200;
+    for (const [k, v] of Object.entries(r.headers || {})) res.set(k, v);
+    if (r.body === undefined || r.body === null) return res.status(status).end();
+    if (typeof r.body === 'string' || typeof r.body === 'number') return res.status(status).send(String(r.body));
+    return res.status(status).json(r.body);
+  };
+  const timeout = new Promise((r) => setTimeout(() => r('timeout'), config.webhookTimeout));
+
+  if (mode === 'immediate') {
+    send({ status: 200, body: { ok: true, executionId: exec.executionId } });
+    return;
+  }
+
+  if (mode === 'lastNode') {
+    const result = await Promise.race([exec.done, timeout]);
+    if (result === 'timeout') return send({ status: 504, body: { error: 'Tempo limite', executionId: exec.executionId } });
+    if (result.status === 'error') return send({ status: 500, body: { error: result.error, executionId: exec.executionId } });
+    return send({ status: 200, body: result.lastOutput });
+  }
+
+  // respondNode (padrão): espera um nó "Responder"; se o fluxo acabar sem ele, devolve a última saída
+  const resp = await Promise.race([exec.response, timeout]);
+  if (resp === 'timeout') return send({ status: 504, body: { error: 'Tempo limite', executionId: exec.executionId } });
+  if (resp) return send(resp);
+  const result = await exec.done;
+  if (result.status === 'error') return send({ status: 500, body: { error: result.error, executionId: exec.executionId } });
+  send({ status: 200, body: result.lastOutput });
+}
+
+app.all(`/${config.webhookPath}/:token`, rawBody, handleWebhook);
+app.all(`/${config.webhookPath}/:token/*`, rawBody, handleWebhook);
+
+// ================================================================= HEALTH (público, usado pelo update.sh)
+const APP_VERSION = require('../package.json').version;
+app.get('/health', async (req, res) => {
+  try {
+    await db.query('SELECT 1');
+    res.json({ ok: true, version: APP_VERSION });
+  } catch (err) {
+    res.status(503).json({ ok: false, version: APP_VERSION, error: 'banco indisponível' });
+  }
+});
+
+// ================================================================= AUTH do painel
+app.use((req, res, next) => {
+  if (!config.adminUser) return next();
+  const [type, b64] = (req.headers.authorization || '').split(' ');
+  if (type === 'Basic' && b64) {
+    const [u, ...rest] = Buffer.from(b64, 'base64').toString().split(':');
+    const pw = rest.join(':');
+    const ok = (a, b) => a.length === b.length && crypto.timingSafeEqual(Buffer.from(a), Buffer.from(b));
+    if (ok(u, config.adminUser) && ok(pw, config.adminPassword)) return next();
+  }
+  res.set('WWW-Authenticate', 'Basic realm="mini-n8n"').status(401).send('Autenticação necessária');
+});
+
+// ================================================================= API
+const api = express.Router();
+api.use(express.json({ limit: '10mb' }));
+const wrap = (fn) => (req, res) => fn(req, res).catch((err) => {
+  console.error('[api]', err);
+  res.status(err.status || 500).json({ error: err.message });
+});
+const httpError = (status, msg) => Object.assign(new Error(msg), { status });
+
+function defaultFlow() {
+  const w = { id: 'n_' + newToken().slice(0, 8), type: 'webhook', name: 'Webhook', x: 80, y: 160, params: { method: 'ANY', responseMode: 'respondNode' } };
+  const r = { id: 'n_' + newToken().slice(0, 8), type: 'respond', name: 'Responder', x: 420, y: 160, params: { status: 200, body: '{\n  "ok": true,\n  "recebido": "{{ $json.body }}"\n}' } };
+  return { nodes: [w, r], edges: [{ from: w.id, fromPort: 'main', to: r.id }] };
+}
+
+const withUrl = (wf) => wf && { ...wf, webhook_url: `${config.webhookBase}/${wf.webhook_token}` };
+
+async function getWf(id) {
+  const { rows } = await db.query('SELECT * FROM workflows WHERE id=$1', [id]);
+  if (!rows[0]) throw httpError(404, 'Fluxo não encontrado');
+  return rows[0];
+}
+
+api.get('/config', (req, res) => res.json({ publicUrl: config.publicUrl, webhookBase: config.webhookBase }));
+
+api.get('/workflows', wrap(async (req, res) => {
+  const { rows } = await db.query(`
+    SELECT w.id, w.name, w.active, w.webhook_token, w.created_at, w.updated_at,
+           jsonb_array_length(w.nodes) AS node_count,
+           (SELECT COUNT(*)::int FROM executions e WHERE e.workflow_id = w.id) AS exec_count,
+           (SELECT MAX(started_at) FROM executions e WHERE e.workflow_id = w.id) AS last_exec
+    FROM workflows w ORDER BY w.updated_at DESC`);
+  res.json(rows.map(withUrl));
+}));
+
+api.post('/workflows', wrap(async (req, res) => {
+  const b = req.body || {};
+  const flow = Array.isArray(b.nodes) && b.nodes.length ? { nodes: b.nodes, edges: b.edges || [] } : defaultFlow();
+  const { rows } = await db.query(
+    'INSERT INTO workflows(name, webhook_token, nodes, edges, variables, active) VALUES ($1,$2,$3,$4,$5,$6) RETURNING *',
+    [b.name || 'Novo fluxo', newToken(), JSON.stringify(flow.nodes), JSON.stringify(flow.edges), JSON.stringify(b.variables || {}), b.active !== false]
+  );
+  res.status(201).json(withUrl(rows[0]));
+}));
+
+api.get('/workflows/:id', wrap(async (req, res) => res.json(withUrl(await getWf(req.params.id)))));
+
+api.put('/workflows/:id', wrap(async (req, res) => {
+  const cur = await getWf(req.params.id);
+  const b = req.body || {};
+  let token = cur.webhook_token;
+  if (b.webhook_token !== undefined && b.webhook_token !== cur.webhook_token) {
+    if (!TOKEN_RE.test(b.webhook_token)) throw httpError(400, 'Caminho do webhook inválido (use letras, números, - e _, 3 a 100 caracteres)');
+    const { rows } = await db.query('SELECT id FROM workflows WHERE webhook_token=$1 AND id<>$2', [b.webhook_token, cur.id]);
+    if (rows.length) throw httpError(409, 'Esse caminho de webhook já está em uso');
+    token = b.webhook_token;
+  }
+  const { rows } = await db.query(
+    `UPDATE workflows SET name=$2, active=$3, nodes=$4, edges=$5, variables=$6, webhook_token=$7, updated_at=NOW()
+     WHERE id=$1 RETURNING *`,
+    [cur.id, b.name ?? cur.name, b.active ?? cur.active,
+     JSON.stringify(b.nodes ?? cur.nodes), JSON.stringify(b.edges ?? cur.edges),
+     JSON.stringify(b.variables ?? cur.variables), token]
+  );
+  res.json(withUrl(rows[0]));
+}));
+
+api.delete('/workflows/:id', wrap(async (req, res) => {
+  await db.query('DELETE FROM workflows WHERE id=$1', [req.params.id]);
+  res.json({ ok: true });
+}));
+
+api.post('/workflows/:id/duplicate', wrap(async (req, res) => {
+  const wf = await getWf(req.params.id);
+  const { rows } = await db.query(
+    'INSERT INTO workflows(name, webhook_token, nodes, edges, variables, active) VALUES ($1,$2,$3,$4,$5,false) RETURNING *',
+    [wf.name + ' (cópia)', newToken(), JSON.stringify(wf.nodes), JSON.stringify(wf.edges), JSON.stringify(wf.variables)]
+  );
+  res.status(201).json(withUrl(rows[0]));
+}));
+
+api.post('/workflows/:id/regenerate-token', wrap(async (req, res) => {
+  const { rows } = await db.query('UPDATE workflows SET webhook_token=$2, updated_at=NOW() WHERE id=$1 RETURNING *', [req.params.id, newToken()]);
+  res.json(withUrl(rows[0]));
+}));
+
+// Execução de teste pelo editor (funciona mesmo com o fluxo inativo)
+api.post('/workflows/:id/run', wrap(async (req, res) => {
+  const wf = await getWf(req.params.id);
+  const b = req.body || {};
+  if (Array.isArray(b.nodes)) wf.nodes = b.nodes; // permite testar sem salvar
+  if (Array.isArray(b.edges)) wf.edges = b.edges;
+  if (b.variables) wf.variables = b.variables;
+  const triggerData = {
+    method: b.method || 'POST',
+    path: b.path || '',
+    headers: b.headers || { 'content-type': 'application/json' },
+    query: b.query || {},
+    body: b.body ?? {},
+    ip: req.ip,
+    receivedAt: new Date().toISOString(),
+    test: true,
+  };
+  const exec = await engine.start(wf, triggerData, 'manual');
+  const result = await exec.done;
+  res.json({ executionId: exec.executionId, status: result.status, error: result.error, response: result.response, log: result.log, lastOutput: result.lastOutput });
+}));
+
+api.get('/workflows/:id/executions', wrap(async (req, res) => {
+  const limit = Math.min(parseInt(req.query.limit, 10) || 50, 500);
+  const { rows } = await db.query(
+    `SELECT id, status, mode, error, started_at, finished_at,
+            EXTRACT(EPOCH FROM (finished_at - started_at)) * 1000 AS ms
+     FROM executions WHERE workflow_id=$1 ORDER BY id DESC LIMIT $2`,
+    [req.params.id, limit]
+  );
+  res.json(rows);
+}));
+
+api.delete('/workflows/:id/executions', wrap(async (req, res) => {
+  await db.query('DELETE FROM executions WHERE workflow_id=$1', [req.params.id]);
+  res.json({ ok: true });
+}));
+
+api.get('/executions/:id', wrap(async (req, res) => {
+  const { rows } = await db.query('SELECT * FROM executions WHERE id=$1', [req.params.id]);
+  if (!rows[0]) throw httpError(404, 'Execução não encontrada');
+  res.json(rows[0]);
+}));
+
+// Variáveis globais ($vars)
+api.get('/variables', wrap(async (req, res) => {
+  const { rows } = await db.query('SELECT key, value, updated_at FROM variables ORDER BY key');
+  res.json(rows);
+}));
+api.put('/variables/:key', wrap(async (req, res) => {
+  const key = req.params.key;
+  if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) throw httpError(400, 'Nome inválido (use letras, números e _ ; não comece com número)');
+  const value = typeof req.body?.value === 'string' ? req.body.value : JSON.stringify(req.body?.value ?? '');
+  await db.query(
+    `INSERT INTO variables(key, value, updated_at) VALUES ($1,$2,NOW())
+     ON CONFLICT (key) DO UPDATE SET value=EXCLUDED.value, updated_at=NOW()`, [key, value]);
+  res.json({ ok: true });
+}));
+api.delete('/variables/:key', wrap(async (req, res) => {
+  await db.query('DELETE FROM variables WHERE key=$1', [req.params.key]);
+  res.json({ ok: true });
+}));
+
+app.use('/api', api);
+app.use('/api', (err, req, res, next) => res.status(err.status || 400).json({ error: err.message }));
+
+// ================================================================= FRONT
+const nm = path.join(__dirname, '..', 'node_modules');
+app.use('/vendor/bootstrap', express.static(path.join(nm, 'bootstrap', 'dist')));
+app.use('/vendor/bootstrap-icons', express.static(path.join(nm, 'bootstrap-icons', 'font')));
+app.use('/vendor/jquery', express.static(path.join(nm, 'jquery', 'dist')));
+app.use(express.static(path.join(__dirname, '..', 'public')));
+app.get('/favicon.ico', (req, res) => res.redirect(301, '/favicon.svg'));
+app.get('/editor/:id', (req, res) => res.sendFile(path.join(__dirname, '..', 'public', 'editor.html')));
+
+// ================================================================= START
+(async () => {
+  // tenta conectar várias vezes: o Postgres pode estar iniciando (boot da VPS / docker compose up)
+  const tries = parseInt(process.env.DB_CONNECT_RETRIES || '15', 10);
+  for (let i = 1; ; i++) {
+    try {
+      await db.migrate();
+      break;
+    } catch (err) {
+      if (err.fatal) {
+        // erro dentro de uma migration: tentar de novo não resolve
+        console.error(err.message);
+        process.exit(1);
+      }
+      if (i >= tries) {
+        console.error(`Não foi possível conectar/migrar o Postgres após ${tries} tentativas:`, err.message);
+        console.error(`Verifique DB_HOST/DB_PORT/DB_USER/DB_PASSWORD/DB_NAME no .env (atual: ${config.db.connectionString ? 'DATABASE_URL' : `${config.db.user}@${config.db.host}:${config.db.port}/${config.db.database}`})`);
+        process.exit(1);
+      }
+      console.warn(`Postgres indisponível (${err.message}). Tentativa ${i}/${tries}, nova tentativa em 2s...`);
+      await new Promise((r) => setTimeout(r, 2000));
+    }
+  }
+  app.listen(config.port, config.host, () => {
+    console.log(`mini-n8n rodando em ${config.host}:${config.port}`);
+    console.log(`Painel:   ${config.publicUrl}`);
+    console.log(`Webhooks: ${config.webhookBase}/<token>`);
+  });
+})();
