@@ -125,7 +125,11 @@ async function run(workflow, triggerData, ctx) {
         enqueueNext(node, 'main', output);
         continue;
       }
-      ctx.respond({ status: 500, headers: {}, body: { error: err.message, node: node.name } });
+      ctx.respond({
+        status: 500,
+        headers: {},
+        body: { error: err.message, node: node.name, ...(err.output ? { details: trim(err.output, 20000) } : {}), executionId: ctx.executionId },
+      });
       return { status: 'error', error: `[${node.name}] ${err.message}`, log, lastOutput };
     }
     entry.ms = Date.now() - t0;

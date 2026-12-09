@@ -35,6 +35,50 @@ async function webhook(node, input) {
 }
 
 // ------------------------------------------------------------------ HTTP Request
+// O fetch do Node devolve só "fetch failed"; o motivo real fica em err.cause
+// (às vezes aninhado, ou um AggregateError com uma tentativa por IP).
+const NET_HINTS = {
+  ECONNREFUSED: 'conexão recusada: nada escutando nesse host/porta (API fora do ar ou porta errada?)',
+  ENOTFOUND: 'domínio não encontrado no DNS (URL digitada errada?)',
+  EAI_AGAIN: 'falha temporária de DNS no servidor',
+  ETIMEDOUT: 'o servidor não respondeu a tempo ao abrir a conexão (firewall?)',
+  ECONNRESET: 'a conexão foi encerrada pelo outro lado',
+  EHOSTUNREACH: 'host inalcançável a partir deste servidor',
+  ENETUNREACH: 'rede inalcançável a partir deste servidor',
+  UND_ERR_CONNECT_TIMEOUT: 'tempo esgotado ao conectar (firewall ou host fora do ar?)',
+  UND_ERR_HEADERS_TIMEOUT: 'a API aceitou a conexão mas não respondeu a tempo',
+  UND_ERR_SOCKET: 'a conexão caiu durante a requisição',
+  CERT_HAS_EXPIRED: 'certificado SSL da API expirado',
+  DEPTH_ZERO_SELF_SIGNED_CERT: 'certificado SSL autoassinado (não confiável)',
+  SELF_SIGNED_CERT_IN_CHAIN: 'certificado SSL autoassinado na cadeia (não confiável)',
+  UNABLE_TO_VERIFY_LEAF_SIGNATURE: 'não foi possível validar o certificado SSL (cadeia incompleta?)',
+  ERR_TLS_CERT_ALTNAME_INVALID: 'o certificado SSL não corresponde a esse domínio',
+  ERR_SSL_WRONG_VERSION_NUMBER: 'erro de SSL: provavelmente a porta é HTTP e a URL usa https (ou o contrário)',
+};
+
+function fetchError(e, { method, url, timeout }) {
+  if (e && (e.name === 'TimeoutError' || e.name === 'AbortError')) {
+    const err = new Error(`Tempo limite de ${timeout}ms excedido em ${method} ${url} (a API não respondeu a tempo)`);
+    err.output = { method, url, code: 'TIMEOUT', timeoutMs: timeout };
+    return err;
+  }
+  // desce pela cadeia de causas até achar o erro de rede de verdade
+  let cause = e;
+  for (let i = 0; i < 5 && cause && cause.cause; i++) cause = cause.cause;
+  if (cause && Array.isArray(cause.errors) && cause.errors.length) cause = cause.errors[0];
+  const code = (cause && cause.code) || (e && e.code) || '';
+  const detail = (cause && cause.message) || (e && e.message) || String(e);
+  const hint = NET_HINTS[code];
+  const err = new Error(`Falha ao conectar em ${method} ${url}: ${hint || detail}${code ? ` [${code}]` : ''}`);
+  err.output = {
+    method, url,
+    code: code || undefined,
+    detail,
+    ...(cause && cause.address ? { address: cause.address, port: cause.port } : {}),
+  };
+  return err;
+}
+
 async function http(node, input, ctx, scope) {
   const prm = p(node);
   const method = (prm.method || 'GET').toUpperCase();
@@ -70,7 +114,12 @@ async function http(node, input, ctx, scope) {
   }
 
   const timeout = parseInt(prm.timeout, 10) || config.nodeTimeout;
-  const res = await fetch(url, { method, headers, body, signal: AbortSignal.timeout(timeout) });
+  let res;
+  try {
+    res = await fetch(url, { method, headers, body, signal: AbortSignal.timeout(timeout) });
+  } catch (e) {
+    throw fetchError(e, { method, url, timeout });
+  }
   const text = await res.text();
   let parsed = text;
   try { parsed = text ? JSON.parse(text) : null; } catch (_) { /* mantém texto */ }
