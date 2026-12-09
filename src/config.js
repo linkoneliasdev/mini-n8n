@@ -30,6 +30,8 @@ const config = {
   webhookTimeout: parseInt(env.WEBHOOK_TIMEOUT || '30000', 10),
   nodeTimeout: parseInt(env.NODE_TIMEOUT || '20000', 10),
   executionsKeep: parseInt(env.EXECUTIONS_KEEP || '200', 10),
+  // fuso usado pelo nó Agendamento (cron) e por $now nas mensagens
+  timezone: env.TIMEZONE || Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC',
 };
 
 config.webhookBase = `${config.publicUrl}/${config.webhookPath}`;

@@ -20,11 +20,20 @@ $(function () {
   // porta de saída sempre como texto ('true'/'false' do IF não podem virar booleano)
   const portOf = (p) => (p === undefined || p === null || p === '' ? 'main' : String(p));
 
+  // lista de fluxos (para o nó "Executar fluxo")
+  let otherFlows = [];
+  api('GET', '/workflows').done((rows) => { otherFlows = rows.filter((w) => String(w.id) !== String(wfId)); });
+
   // ================================================================ carregar / salvar
   function load() {
     api('GET', '/workflows/' + wfId).done((data) => {
       wf = data;
       nodes = data.nodes || [];
+      // nós sem posição (JSON montado à mão): espalha na horizontal
+      nodes.forEach((n, i) => {
+        if (!Number.isFinite(n.x)) n.x = 80 + i * 260;
+        if (!Number.isFinite(n.y)) n.y = 160;
+      });
       edges = (data.edges || []).map((e) => ({ ...e, fromPort: portOf(e.fromPort) }));
       $('#wfName').val(wf.name);
       $('#wfActive').prop('checked', wf.active);
@@ -55,7 +64,7 @@ $(function () {
 
   // ================================================================ paleta
   Object.entries(defs).forEach(([type, d]) => {
-    if (d.unique) return;
+    if (d.noDelete) return; // o Webhook já vem em todo fluxo
     $('#paletteList').append(`
       <div class="palette-item" draggable="true" data-type="${type}">
         <span class="ico" style="background:${d.color}"><i class="bi ${d.icon}"></i></span>
@@ -85,6 +94,7 @@ $(function () {
 
   function addNode(type, x, y, params, name) {
     const d = defs[type];
+    if (d.unique && nodes.some((n) => n.type === type)) { toast(`O fluxo já tem um nó "${d.label}"`, 'warning'); return null; }
     const n = {
       id: uid(), type, name: uniqueName(name || d.label),
       x: Math.round(x), y: Math.round(y),
@@ -299,7 +309,7 @@ $(function () {
         const to = $target.data('id');
         const tn = nodes.find((n) => n.id === to);
         if (to === drag.from) toast('Não dá para ligar um nó nele mesmo', 'warning');
-        else if (defs[tn.type].noInput) toast('O Webhook é o gatilho e não tem entrada', 'warning');
+        else if (defs[tn.type].noInput) toast(`"${defs[tn.type].label}" é um gatilho e não tem entrada`, 'warning');
         else if (edges.some((x) => x.from === drag.from && x.to === to && portOf(x.fromPort) === drag.port)) { /* já existe */ }
         else { edges.push({ from: drag.from, fromPort: drag.port, to }); setDirty(true); }
       }
@@ -359,7 +369,7 @@ $(function () {
     $('#nmName').val(n.name);
     $('#nmDisabled').prop('checked', !!n.disabled);
     $('#nmDelete').toggle(!d.noDelete);
-    $form = NodeDefs.renderForm(n.type, n.params || {}, { webhookUrl: wf.webhook_url });
+    $form = NodeDefs.renderForm(n.type, n.params || {}, { webhookUrl: wf.webhook_url, workflows: otherFlows });
     $('#nmForm').empty().append($form);
     lastFocus = null;
     fillDataPanels();
@@ -502,14 +512,20 @@ $(function () {
     $('#tQuery').val(t.query && Object.keys(t.query).length ? JSON.stringify(t.query) : '');
     $('#tHeaders').val(t.headers ? JSON.stringify(t.headers) : '');
     $('#tBody').val(JSON.stringify(t.body ?? {}, null, 2));
+    const hasSchedule = nodes.some((n) => n.type === 'schedule');
+    $('#tTriggerRow').toggle(hasSchedule);
+    $('#tTrigger').val(hasSchedule && t.trigger === 'schedule' ? 'schedule' : 'webhook').trigger('change');
     $('#tResult').empty();
     testModal.show();
   });
+
+  $('#tTrigger').on('change', function () { $('#tWebhookFields').toggle(this.value !== 'schedule'); });
 
   $('#tRun').on('click', () => {
     let data;
     try {
       data = {
+        trigger: $('#tTrigger').is(':visible') ? $('#tTrigger').val() : 'webhook',
         method: $('#tMethod').val(),
         query: parseJsonField('#tQuery', {}),
         headers: parseJsonField('#tHeaders', undefined),

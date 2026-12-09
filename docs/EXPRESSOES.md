@@ -404,6 +404,34 @@ O que estiver dentro de `{{ }}` é JavaScript. Dá para formatar, calcular e dec
 | `{{ $execution.id }}` | número da execução (o mesmo que aparece no painel Execuções) |
 | `{{ $execution.workflowId }}` | ID do fluxo |
 
+### Sessão: `$json.session` e `$session`
+
+Depois de um nó **Sessão**, a saída dele tem `session` (os dados salvos daquele contato), `sessionExists` e `sessionKey`.
+
+| Expressão | Resultado |
+|---|---|
+| `{{ $json.session.etapa }}` | no nó logo depois da Sessão |
+| `{{ $node["Sessão"].json.session.nome }}` | em qualquer nó depois |
+| `{{ ($session.tentativas \|\| 0) + 1 }}` | **dentro** do nó Sessão (Salvar): dados atuais, antes de salvar |
+
+Guia de bots com exemplos: [BOTS.md](BOTS.md).
+
+### Dentro de um Loop: `$loop`
+
+No trecho ligado à saída **cada item** de um Loop, `$json` é o item da vez (valores simples viram `{ value }`) e:
+
+| Expressão | Resultado |
+|---|---|
+| `{{ $loop.index }}` | posição do item, começando em 0 |
+| `{{ $loop.index + 1 }} de {{ $loop.total }}` | ex: `3 de 10` |
+| `{{ $loop.item }}` | o item original |
+
+Na saída **concluído**: `{{ $json.items }}` (resultado de cada volta), `{{ $json.count }}`, `{{ $json.errors }}`.
+
+### Agendamento
+
+Num fluxo disparado pelo nó **Agendamento**, `$json` (e `$webhook`) é `{ firedAt, scheduledFor, timezone }`.
+
 ---
 
 ## 3. Onde as expressões funcionam
@@ -526,4 +554,9 @@ DATA
 
 EXECUÇÃO
 {{ $execution.id }}
+
+SESSÃO / LOOP
+{{ $json.session.etapa }}             depois do nó Sessão
+{{ ($session.contador || 0) + 1 }}    dentro do nó Sessão (Salvar)
+{{ $loop.index }} / {{ $loop.total }} dentro de um Loop
 ```

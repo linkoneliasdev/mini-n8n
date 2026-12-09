@@ -148,6 +148,79 @@ $(function () {
       .always(() => $btn.prop('disabled', !importData));
   });
 
+  // ------------------------------------------------ sessões
+  let sessions = [];
+  const sessModal = new bootstrap.Modal('#sessModal');
+  let sessEditing = null;
+  let sessTimer = null;
+
+  function loadSessions() {
+    const q = $('#sessSearch').val().trim(), wfSel = $('#sessFlow').val();
+    api('GET', `/sessions?limit=300&q=${encodeURIComponent(q)}${wfSel ? '&workflow=' + wfSel : ''}`).done((r) => {
+      sessions = r.rows;
+      $('#sessCount').text(r.total || '');
+      if (!sessions.length) {
+        return $('#sessRows').html('<tr><td colspan="6" class="text-center text-muted py-4">Nenhuma sessão. Elas aparecem quando um fluxo usa o nó <b>Sessão</b> para salvar.</td></tr>');
+      }
+      $('#sessRows').html(sessions.map((x, i) => {
+        const json = JSON.stringify(x.data);
+        return `<tr data-i="${i}">
+          <td class="mono fw-semibold">${esc(x.label)}</td>
+          <td>${x.scope === 'global' ? '<span class="badge text-bg-secondary">global</span>' : esc(x.workflow_name || '#' + x.workflow_id)}</td>
+          <td class="mono text-muted" style="max-width:380px"><div class="text-truncate" title="${esc(json)}">${esc(json)}</div></td>
+          <td class="text-nowrap">${fmtDate(x.updated_at)}</td>
+          <td class="text-nowrap text-muted">${x.expires_at ? fmtDate(x.expires_at) : 'nunca'}</td>
+          <td class="text-end text-nowrap">
+            <button class="btn btn-sm btn-outline-primary sess-edit" title="Ver / editar"><i class="bi bi-pencil"></i></button>
+            <button class="btn btn-sm btn-outline-danger sess-del" title="Apagar (recomeçar)"><i class="bi bi-trash"></i></button>
+          </td></tr>`;
+      }).join(''));
+    });
+  }
+  const sessOf = (el) => sessions[$(el).closest('tr').data('i')];
+
+  $('#tabSessionsBtn').on('shown.bs.tab', () => {
+    const cur = $('#sessFlow').val();
+    $('#sessFlow').html('<option value="">Todos os fluxos</option>' + flows.map((f) => `<option value="${f.id}">${esc(f.name)}</option>`).join('')).val(cur);
+    loadSessions();
+  });
+  $('#sessSearch').on('input', () => { clearTimeout(sessTimer); sessTimer = setTimeout(loadSessions, 300); });
+  $('#sessFlow').on('change', loadSessions);
+  $('#sessReload').on('click', loadSessions);
+  $('#sessRows')
+    .on('click', '.sess-del', function () {
+      const x = sessOf(this);
+      if (!App.confirm(`Apagar a sessão de "${x.label}"? O contato recomeça do zero.`)) return;
+      api('DELETE', '/sessions', { key: x.key }).done(() => { toast('Sessão apagada'); loadSessions(); });
+    })
+    .on('click', '.sess-edit', function () {
+      sessEditing = sessOf(this);
+      $('#sessModalKey').text(sessEditing.label);
+      $('#sessModalData').val(JSON.stringify(sessEditing.data, null, 2));
+      sessModal.show();
+    });
+  $('#sessModalSave').on('click', () => {
+    let data;
+    try { data = JSON.parse($('#sessModalData').val()); } catch (e) { return toast('JSON inválido: ' + e.message, 'danger'); }
+    api('PUT', '/sessions', { key: sessEditing.key, data }).done(() => { toast('Sessão salva'); sessModal.hide(); loadSessions(); });
+  });
+  $('#sessModalDel').on('click', () => {
+    if (!App.confirm('Apagar esta sessão? O contato recomeça do zero.')) return;
+    api('DELETE', '/sessions', { key: sessEditing.key }).done(() => { toast('Sessão apagada'); sessModal.hide(); loadSessions(); });
+  });
+  $('#sessClear').on('click', () => {
+    if (!sessions.length) return;
+    const wfSel = $('#sessFlow').val();
+    const filtered = $('#sessSearch').val().trim();
+    if (filtered) {
+      if (!App.confirm(`Apagar as ${sessions.length} sessões listadas?`)) return;
+      $.when(...sessions.map((x) => api('DELETE', '/sessions', { key: x.key }))).done(() => { toast('Sessões apagadas'); loadSessions(); });
+    } else {
+      if (!App.confirm(wfSel ? 'Apagar TODAS as sessões deste fluxo?' : 'Apagar TODAS as sessões de todos os fluxos?')) return;
+      api('DELETE', '/sessions', wfSel ? { workflow: Number(wfSel) } : { all: true }).done((r) => { toast(`${r.deleted} sessões apagadas`); loadSessions(); });
+    }
+  });
+
   // ------------------------------------------------ variáveis
   function loadVars() {
     api('GET', '/variables').done((rows) => {

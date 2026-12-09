@@ -4,6 +4,8 @@ const express = require('express');
 const config = require('./config');
 const db = require('./db');
 const engine = require('./engine');
+const scheduler = require('./scheduler');
+const { resolveString, toText } = require('./expr');
 
 const app = express();
 app.set('trust proxy', true);
@@ -59,12 +61,37 @@ async function handleWebhook(req, res) {
       return res.status(405).json({ error: `Método ${req.method} não permitido. Use ${tp.method}.` });
     }
 
-    const exec = await engine.start(wf, triggerData, 'webhook');
+    // chaves de fila / duplicidade calculadas a partir do que chegou (ex: {{ $json.body.telefone }})
+    const keyOf = (expr) => {
+      if (!expr || !String(expr).trim()) return '';
+      try { return toText(resolveString(String(expr), { $json: triggerData, $input: triggerData, $webhook: triggerData, $vars: {} })).trim(); }
+      catch (_) { return ''; }
+    };
+    if (tp.dedupe) {
+      const dk = keyOf(tp.dedupeKey);
+      if (dk && isDuplicate(`${wf.id}:${dk}`, (parseFloat(tp.dedupeMinutes) || 10) * 60000)) {
+        return res.status(200).json({ ok: true, duplicate: true, ignored: 'mensagem repetida' });
+      }
+    }
+    const qk = tp.queue ? keyOf(tp.queueKey) : '';
+    const exec = await engine.start(wf, triggerData, 'webhook', { lockKey: qk ? `${wf.id}:${qk}` : '' });
     await answer(res, exec, tp.responseMode || 'respondNode', tp);
   } catch (err) {
     console.error('[webhook]', err);
     if (!res.headersSent) res.status(500).json({ error: err.message });
   }
+}
+
+// ----------------------------------------------------------------- duplicadas (memória)
+// Guarda as chaves vistas recentemente (ex: id da mensagem do WhatsApp) para ignorar reenvios.
+const seen = new Map();
+function isDuplicate(key, ttlMs) {
+  const now = Date.now();
+  if (seen.size > 50000) for (const [k, exp] of seen) if (exp < now) seen.delete(k);
+  const exp = seen.get(key);
+  if (exp && exp > now) return true;
+  seen.set(key, now + ttlMs);
+  return false;
 }
 
 /** Decide quando e o que responder ao chamador do webhook. */
@@ -313,17 +340,26 @@ api.post('/workflows/:id/run', wrap(async (req, res) => {
   if (Array.isArray(b.nodes)) wf.nodes = b.nodes; // permite testar sem salvar
   if (Array.isArray(b.edges)) wf.edges = b.edges;
   if (b.variables) wf.variables = b.variables;
-  const triggerData = {
-    method: b.method || 'POST',
-    path: b.path || '',
-    headers: b.headers || { 'content-type': 'application/json' },
-    query: b.query || {},
-    body: b.body ?? {},
-    ip: req.ip,
-    receivedAt: new Date().toISOString(),
-    test: true,
-  };
-  const exec = await engine.start(wf, triggerData, 'manual');
+  let triggerData, opts = {};
+  if (b.trigger === 'schedule') {
+    const sn = (wf.nodes || []).find((n) => n.type === 'schedule');
+    if (!sn) throw httpError(400, 'O fluxo não tem nó Agendamento');
+    const now = new Date().toISOString();
+    triggerData = { firedAt: now, scheduledFor: now, timezone: config.timezone, mode: 'schedule', test: true };
+    opts.triggerNodeId = sn.id;
+  } else {
+    triggerData = {
+      method: b.method || 'POST',
+      path: b.path || '',
+      headers: b.headers || { 'content-type': 'application/json' },
+      query: b.query || {},
+      body: b.body ?? {},
+      ip: req.ip,
+      receivedAt: new Date().toISOString(),
+      test: true,
+    };
+  }
+  const exec = await engine.start(wf, triggerData, 'manual', opts);
   const result = await exec.done;
   res.json({ executionId: exec.executionId, status: result.status, error: result.error, response: result.response, log: result.log, lastOutput: result.lastOutput });
 }));
@@ -348,6 +384,47 @@ api.get('/executions/:id', wrap(async (req, res) => {
   const { rows } = await db.query('SELECT * FROM executions WHERE id=$1', [req.params.id]);
   if (!rows[0]) throw httpError(404, 'Execução não encontrada');
   res.json(rows[0]);
+}));
+
+// Agendamento: valida e mostra os próximos disparos
+api.post('/schedule/preview', (req, res) => {
+  try { res.json(scheduler.preview(req.body || {}, 3)); } catch (err) { res.status(400).json({ error: err.message }); }
+});
+
+// Sessões (memória por contato do nó "Sessão")
+const sessionScope = (r) => (r.key.startsWith('g:') ? 'global' : 'fluxo');
+api.get('/sessions', wrap(async (req, res) => {
+  const q = String(req.query.q || '').trim();
+  const wfId = parseInt(req.query.workflow, 10) || null;
+  const limit = Math.min(parseInt(req.query.limit, 10) || 100, 500);
+  const { rows } = await db.query(
+    `SELECT s.key, s.workflow_id, w.name AS workflow_name, s.data, s.expires_at, s.created_at, s.updated_at
+     FROM sessions s LEFT JOIN workflows w ON w.id = s.workflow_id
+     WHERE (s.expires_at IS NULL OR s.expires_at > NOW())
+       AND ($1 = '' OR s.key ILIKE '%' || $1 || '%' OR s.data::text ILIKE '%' || $1 || '%')
+       AND ($2::int IS NULL OR s.workflow_id = $2)
+     ORDER BY s.updated_at DESC LIMIT $3`, [q, wfId, limit]);
+  const { rows: c } = await db.query('SELECT COUNT(*)::int AS n FROM sessions WHERE expires_at IS NULL OR expires_at > NOW()');
+  res.json({
+    total: c[0].n,
+    rows: rows.map((r) => ({ ...r, scope: sessionScope(r), label: r.key.replace(/^wf:\d+:|^g:/, '') })),
+  });
+}));
+api.put('/sessions', wrap(async (req, res) => {
+  const { key, data } = req.body || {};
+  if (!key || typeof data !== 'object' || data === null || Array.isArray(data)) throw httpError(400, 'Envie { key, data: {...} }');
+  const { rowCount } = await db.query('UPDATE sessions SET data=$2, updated_at=NOW() WHERE key=$1', [key, JSON.stringify(data)]);
+  if (!rowCount) throw httpError(404, 'Sessão não encontrada');
+  res.json({ ok: true });
+}));
+api.delete('/sessions', wrap(async (req, res) => {
+  const b = req.body || {};
+  let r;
+  if (b.key) r = await db.query('DELETE FROM sessions WHERE key=$1', [b.key]);
+  else if (b.workflow) r = await db.query('DELETE FROM sessions WHERE workflow_id=$1', [b.workflow]);
+  else if (b.all === true) r = await db.query('DELETE FROM sessions');
+  else throw httpError(400, 'Informe key, workflow ou all: true');
+  res.json({ ok: true, deleted: r.rowCount });
 }));
 
 // Variáveis globais ($vars)
@@ -408,5 +485,7 @@ app.get('/editor/:id', (req, res) => res.sendFile(path.join(__dirname, '..', 'pu
     console.log(`mini-n8n rodando em ${config.host}:${config.port}`);
     console.log(`Painel:   ${config.publicUrl}`);
     console.log(`Webhooks: ${config.webhookBase}/<token>`);
+    console.log(`Fuso dos agendamentos: ${config.timezone}`);
+    scheduler.startScheduler();
   });
 })();

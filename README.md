@@ -21,15 +21,21 @@ Ideal para intermediar APIs (ex: sua API de WhatsApp) sem obrigar ninguém a ins
 - Ao configurar um nó, você vê os dados que chegaram e **clica no campo para inserir a expressão**
 - Variáveis globais (`$vars`), variáveis por fluxo e variáveis definidas durante a execução
 - Botão **Testar** que simula uma chamada (funciona sem salvar e com o fluxo inativo)
-- Importar/exportar fluxos em JSON
+- Importar/exportar fluxos em JSON (com verificação antes de importar)
+- **Bots:** sessão por contato, fila por contato, descarte de mensagens repetidas. Guia: **[docs/BOTS.md](docs/BOTS.md)**
+- **Agendamento** (a cada X minutos, horários fixos ou cron) e **Loop** sobre listas
 - Painel protegido por login (Basic Auth). Os webhooks continuam públicos.
 
 ### Nós disponíveis
 
 | Nó | O que faz |
 |---|---|
-| **Webhook** | Gatilho. Recebe GET/POST/PUT... Saída: `{ method, path, headers, query, body, ip }` |
-| **HTTP Request** | Chama qualquer API (JSON, form ou texto). Saída: `{ status, ok, headers, body }` |
+| **Webhook** | Gatilho. Recebe GET/POST/PUT... Saída: `{ method, path, headers, query, body, ip }`. Opções de fila por contato e de ignorar repetidas |
+| **Agendamento** | Gatilho por horário: a cada X minutos, horários fixos (ex: 09:00 seg-sex) ou cron. Fuso em `TIMEZONE` no `.env` |
+| **HTTP Request** | Chama qualquer API (JSON, form ou texto), com novas tentativas opcionais. Saída: `{ status, ok, headers, body }` |
+| **Sessão** | Memória por contato: ler / salvar / apagar, com expiração. Ex: etapa da conversa do bot |
+| **Loop** | Roda um trecho do fluxo para cada item de uma lista e junta os resultados |
+| **Executar fluxo** | Chama outro fluxo e usa o resultado (reaproveitar partes) |
 | **Definir campos** | Monta/formata um objeto novo; pode gravar em `$vars` (na execução ou global no banco) |
 | **Código JS** | JavaScript livre (async, com `fetch`). O `return` vira a saída |
 | **Condição (IF)** | Regras com E/OU → saídas *verdadeiro* / *falso* |
@@ -49,6 +55,8 @@ Qualquer campo aceita `{{ ... }}` com JavaScript:
 {{ $webhook.query.id }}                  dados originais do webhook
 {{ $json.body.nome.toUpperCase() }}      qualquer JS
 {{ $now.toISOString() }}                 data/hora
+{{ $json.session.etapa }}                dados da sessão (depois de um nó Sessão)
+{{ $loop.index }}                        posição do item (dentro de um Loop)
 ```
 
 Se o campo tiver **só** a expressão, o tipo original é mantido (objeto, número...).

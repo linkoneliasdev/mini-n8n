@@ -10,6 +10,7 @@ const db = require('../db');
 const { resolveString, resolveDeep, resolveJsonText, toText } = require('../expr');
 
 const p = (node) => node.params || {};
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 function setPath(obj, path, value) {
   const parts = String(path).split('.').filter(Boolean);
@@ -114,11 +115,26 @@ async function http(node, input, ctx, scope) {
   }
 
   const timeout = parseInt(prm.timeout, 10) || config.nodeTimeout;
-  let res;
-  try {
-    res = await fetch(url, { method, headers, body, signal: AbortSignal.timeout(timeout) });
-  } catch (e) {
-    throw fetchError(e, { method, url, timeout });
+  // novas tentativas: em falha de conexão, tempo esgotado, HTTP 429 e 5xx
+  const retries = Math.min(Math.max(parseInt(prm.retries, 10) || 0, 0), 5);
+  const retryDelay = Math.min(parseInt(prm.retryDelay, 10) || 1000, 30000);
+  let res, attempt = 0;
+  for (;;) {
+    attempt++;
+    try {
+      res = await fetch(url, { method, headers, body, signal: AbortSignal.timeout(timeout) });
+    } catch (e) {
+      if (attempt <= retries) { await sleep(retryDelay * attempt); continue; }
+      const err = fetchError(e, { method, url, timeout });
+      if (attempt > 1) { err.message += ` (após ${attempt} tentativas)`; err.output.attempts = attempt; }
+      throw err;
+    }
+    if ((res.status === 429 || res.status >= 500) && attempt <= retries) {
+      await res.text().catch(() => {});
+      await sleep(retryDelay * attempt);
+      continue;
+    }
+    break;
   }
   const text = await res.text();
   let parsed = text;
@@ -131,30 +147,36 @@ async function http(node, input, ctx, scope) {
     body: parsed,
   };
   if (!res.ok && prm.failOnError) {
-    const err = new Error(`HTTP ${res.status} em ${method} ${url}`);
+    const err = new Error(`HTTP ${res.status} em ${method} ${url}${attempt > 1 ? ` (após ${attempt} tentativas)` : ''}`);
     err.output = output;
     throw err;
   }
-  return { output };
+  return { output, info: attempt > 1 ? `${attempt} tentativas` : undefined };
 }
 
 // ------------------------------------------------------------------ Set (definir campos / variáveis)
-async function set(node, input, ctx, scope) {
-  const prm = p(node);
-  const out = prm.keepInput && input && typeof input === 'object' ? plain(input) : {};
-  const assigned = {};
-  for (const f of prm.fields || []) {
+/** Resolve a lista de campos { key, type, value } e aplica em cada objeto alvo. */
+function applyFields(fields, scope, targets) {
+  for (const f of fields || []) {
     if (!f || !f.key) continue;
+    const key = toText(resolveString(f.key, scope)).trim();
+    if (!key) continue;
     let val = resolveString(f.value ?? '', scope);
     if (f.type === 'number') val = Number(val);
     else if (f.type === 'boolean') val = val === true || val === 'true' || val === '1';
     else if (f.type === 'json' && typeof val === 'string') {
-      try { val = JSON.parse(val); } catch (_) { throw new Error(`Campo "${f.key}" não é um JSON válido`); }
+      try { val = JSON.parse(val); } catch (_) { throw new Error(`Campo "${key}" não é um JSON válido`); }
     }
     val = plain(val);
-    setPath(out, f.key, val);
-    setPath(assigned, f.key, val);
+    for (const t of targets) setPath(t, key, val);
   }
+}
+
+async function set(node, input, ctx, scope) {
+  const prm = p(node);
+  const out = prm.keepInput && input && typeof input === 'object' ? plain(input) : {};
+  const assigned = {};
+  applyFields(prm.fields, scope, [out, assigned]);
 
   // escopo de variáveis: none | exec | global
   if (prm.saveTo === 'exec' || prm.saveTo === 'global') {
@@ -264,12 +286,106 @@ async function respond(node, input, ctx, scope) {
   return { output: input, info: sent ? 'resposta enviada' : 'resposta já havia sido enviada' };
 }
 
+// ------------------------------------------------------------------ Sessão (memória por contato)
+const sessionKey = (prm, ctx, scope) => {
+  const k = toText(resolveString(prm.key ?? '', scope)).trim();
+  if (!k) throw new Error('A chave da sessão ficou vazia. Ex: {{ $json.body.telefone }}');
+  if (k.length > 300) throw new Error('Chave da sessão muito longa (máx. 300 caracteres)');
+  return { k, full: prm.scope === 'global' ? `g:${k}` : `wf:${ctx.workflowId}:${k}` };
+};
+
+async function readSession(full) {
+  const { rows } = await db.query(
+    'SELECT data FROM sessions WHERE key=$1 AND (expires_at IS NULL OR expires_at > NOW())', [full]);
+  return rows[0] ? rows[0].data : null;
+}
+
+async function session(node, input, ctx, scope) {
+  const prm = p(node);
+  const op = prm.operation || 'get';
+  const { k, full } = sessionKey(prm, ctx, scope);
+  const base = input && typeof input === 'object' && !Array.isArray(input) ? plain(input) : { value: input };
+  const ttlMin = parseFloat(toText(resolveString(String(prm.ttl ?? ''), scope))) || 0;
+
+  if (op === 'delete') {
+    await db.query('DELETE FROM sessions WHERE key=$1', [full]);
+    return { output: { ...base, session: {}, sessionExists: false, sessionKey: k }, info: 'sessão apagada' };
+  }
+
+  let data = await readSession(full);
+  const existed = data !== null;
+
+  if (op === 'get') {
+    if (existed && prm.touch && ttlMin > 0) {
+      await db.query('UPDATE sessions SET expires_at = NOW() + make_interval(secs => $2::float8 * 60) WHERE key=$1', [full, ttlMin]);
+    }
+    return { output: { ...base, session: data || {}, sessionExists: existed, sessionKey: k }, info: existed ? 'sessão encontrada' : 'sessão nova (vazia)' };
+  }
+
+  // set
+  data = prm.mode === 'replace' || !data ? {} : plain(data);
+  const sScope = { ...scope, $session: data };
+  applyFields(prm.fields, sScope, [data]);
+  for (const path of String(prm.remove || '').split(',').map((x) => x.trim()).filter(Boolean)) {
+    const parts = path.split('.');
+    let cur = data;
+    for (let i = 0; i < parts.length - 1 && cur; i++) cur = cur[parts[i]];
+    if (cur && typeof cur === 'object') delete cur[parts[parts.length - 1]];
+  }
+  await db.query(
+    `INSERT INTO sessions(key, workflow_id, data, expires_at, updated_at)
+     VALUES ($1, $2, $3, CASE WHEN $4::float8 > 0 THEN NOW() + make_interval(secs => $4::float8 * 60) END, NOW())
+     ON CONFLICT (key) DO UPDATE SET data=EXCLUDED.data, expires_at=EXCLUDED.expires_at, updated_at=NOW()`,
+    [full, prm.scope === 'global' ? null : ctx.workflowId, JSON.stringify(data), ttlMin]
+  );
+  return { output: { ...base, session: data, sessionExists: true, sessionKey: k }, info: existed ? 'sessão atualizada' : 'sessão criada' };
+}
+
+// ------------------------------------------------------------------ Executar outro fluxo
+async function subflow(node, input, ctx, scope) {
+  const engine = require('../engine'); // require tardio: engine também importa este arquivo
+  const prm = p(node);
+  const id = parseInt(resolveString(String(prm.workflowId ?? ''), scope), 10);
+  if (!id) throw new Error('Escolha o fluxo a executar');
+  if (id === ctx.workflowId) throw new Error('Um fluxo não pode chamar a si mesmo');
+  if ((ctx.depth || 0) + 1 > engine.MAX_DEPTH) throw new Error(`Limite de ${engine.MAX_DEPTH} subfluxos encadeados`);
+  const { rows } = await db.query('SELECT * FROM workflows WHERE id=$1', [id]);
+  const wf = rows[0];
+  if (!wf) throw new Error(`Fluxo #${id} não encontrado`);
+  const data = prm.data && String(prm.data).trim() ? resolveJsonText(prm.data, scope) : input;
+  const triggerData = {
+    method: 'SUBFLOW', path: '', headers: {}, query: {}, body: plain(data),
+    parent: { executionId: ctx.executionId, workflowId: ctx.workflowId }, receivedAt: new Date().toISOString(),
+  };
+  const exec = await engine.start(wf, triggerData, 'subflow', { depth: (ctx.depth || 0) + 1 });
+  if (prm.wait === false) return { output: { started: true, workflowId: id, executionId: exec.executionId }, info: `fluxo "${wf.name}" iniciado` };
+  const r = await exec.done;
+  if (r.status === 'error') {
+    const err = new Error(`Fluxo "${wf.name}" (execução #${exec.executionId}) falhou: ${r.error}`);
+    err.output = { workflowId: id, executionId: exec.executionId };
+    throw err;
+  }
+  let out = r.response ? r.response.body : r.lastOutput;
+  out = plain(out);
+  if (out === null || out === undefined || typeof out !== 'object') out = { value: out };
+  return { output: out, info: `fluxo "${wf.name}" · execução #${exec.executionId}` };
+}
+
+// ------------------------------------------------------------------ Agendamento (gatilho) / Loop
+async function schedule(node, input) {
+  return { output: input };
+}
+async function loop() {
+  throw new Error('O nó Loop é executado pelo motor'); // nunca chamado: tratado em engine.js
+}
+
 // ------------------------------------------------------------------ Nota (não faz nada, só passa)
 async function noop(node, input) {
   return { output: input };
 }
 
 module.exports = {
-  webhook, http, set, code, if: ifNode, switch: switchNode, delay, respond, noop,
+  webhook, schedule, http, set, code, if: ifNode, switch: switchNode, delay, respond, noop,
+  session, subflow, loop,
   _helpers: { compare, resolveDeep },
 };

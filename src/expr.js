@@ -9,6 +9,7 @@
  *   $webhook   -> dados que chegaram no webhook { method, headers, query, body, path }
  *   $now       -> new Date()
  *   $execution -> { id, workflowId }
+ *   $loop      -> dentro de um Loop: { index, total, item }
  *
  * Observação: vm NÃO é um sandbox de segurança. Use apenas com fluxos que você mesmo cria.
  */
@@ -40,6 +41,7 @@ function buildScope(ctx, input) {
     $webhook: ctx.webhook || {},
     $now: new Date(),
     $execution: { id: ctx.executionId, workflowId: ctx.workflowId },
+    $loop: ctx.loop ? { index: ctx.loop.index, total: ctx.loop.total, item: ctx.loop.item } : undefined,
   };
 }
 

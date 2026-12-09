@@ -140,10 +140,17 @@
 <div class="modal fade" id="testModal" tabindex="-1">
   <div class="modal-dialog modal-lg">
     <div class="modal-content">
-      <div class="modal-header py-2"><h6 class="modal-title"><i class="bi bi-play-fill"></i> Testar fluxo (simula uma chamada ao webhook)</h6>
+      <div class="modal-header py-2"><h6 class="modal-title"><i class="bi bi-play-fill"></i> Testar fluxo</h6>
         <button type="button" class="btn-close" data-bs-dismiss="modal"></button></div>
       <div class="modal-body">
-        <div class="row g-2">
+        <div class="mb-2" id="tTriggerRow" style="display:none">
+          <label class="form-label small fw-semibold">Gatilho</label>
+          <select class="form-select form-select-sm" id="tTrigger" style="max-width:320px">
+            <option value="webhook">Webhook (simula uma requisição)</option>
+            <option value="schedule">Agendamento (roda como se fosse a hora)</option>
+          </select>
+        </div>
+        <div class="row g-2" id="tWebhookFields">
           <div class="col-md-3">
             <label class="form-label small fw-semibold">Método</label>
             <select class="form-select form-select-sm" id="tMethod"><option>POST</option><option>GET</option><option>PUT</option><option>PATCH</option><option>DELETE</option></select>
