@@ -48,9 +48,7 @@ $(function () {
     })
     .on('click', '.act-dup', function () { api('POST', `/workflows/${rowId(this)}/duplicate`).done(loadFlows); })
     .on('click', '.act-export', function () {
-      api('GET', '/workflows/' + rowId(this)).done((wf) => {
-        download(`${wf.name.replace(/[^\w-]+/g, '_')}.json`, JSON.stringify({ name: wf.name, nodes: wf.nodes, edges: wf.edges, variables: wf.variables }, null, 2));
-      });
+      api('GET', '/workflows/' + rowId(this)).done(App.exportFlow);
     })
     .on('click', '.act-del', function () {
       if (!App.confirm('Excluir este fluxo e todas as execuções?')) return;
@@ -63,19 +61,91 @@ $(function () {
     api('POST', '/workflows', { name }).done((wf) => { location.href = '/editor/' + wf.id; });
   });
 
-  $('#importFile').on('change', function () {
-    const file = this.files[0];
-    if (!file) return;
-    const reader = new FileReader();
-    reader.onload = () => {
-      try {
-        const data = JSON.parse(reader.result);
-        api('POST', '/workflows', { ...data, name: (data.name || 'Importado') + ' (importado)', active: false })
-          .done(() => { toast('Fluxo importado'); loadFlows(); });
-      } catch (e) { toast('Arquivo JSON inválido', 'danger'); }
-    };
-    reader.readAsText(file);
-    this.value = '';
+  // ------------------------------------------------ importar JSON
+  const importModal = new bootstrap.Modal('#importModal');
+  let importData = null; // JSON já parseado e validado pelo servidor
+  let checkTimer = null;
+
+  $('#btnImport').on('click', () => {
+    $('#importText, #importName').val('');
+    $('#importActive').prop('checked', false);
+    $('#importFileName').text('ou cole o JSON exportado abaixo (pode arrastar o arquivo pra caixa)');
+    $('#importReport').empty();
+    $('#btnDoImport').prop('disabled', true);
+    importData = null;
+    importModal.show();
+    setTimeout(() => $('#importText').trigger('focus'), 300);
+  });
+
+  function readFiles(files) {
+    if (!files || !files.length) return;
+    Promise.all([...files].map((f) => f.text())).then((texts) => {
+      let text = texts[0];
+      if (texts.length > 1) {
+        // vários arquivos: junta tudo numa lista
+        try { text = JSON.stringify(texts.map((t) => JSON.parse(t)).flatMap((d) => (Array.isArray(d) ? d : d.flows || [d])), null, 2); }
+        catch (e) { return renderReport({ parseError: 'Um dos arquivos não é um JSON válido: ' + e.message }); }
+      }
+      $('#importFileName').text([...files].map((f) => f.name).join(', '));
+      $('#importText').val(text);
+      checkImport();
+    });
+  }
+
+  $('#importFile').on('change', function () { readFiles(this.files); this.value = ''; });
+  $('#importText')
+    .on('input', () => { clearTimeout(checkTimer); checkTimer = setTimeout(checkImport, 400); })
+    .on('dragover', (e) => { e.preventDefault(); })
+    .on('drop', (e) => { e.preventDefault(); readFiles(e.originalEvent.dataTransfer.files); });
+
+  function checkImport() {
+    importData = null;
+    $('#btnDoImport').prop('disabled', true);
+    const raw = $('#importText').val().trim();
+    if (!raw) return $('#importReport').empty();
+    let data;
+    try { data = JSON.parse(raw); } catch (e) { return renderReport({ parseError: e.message }); }
+    $.ajax({ method: 'POST', url: '/api/workflows/import', contentType: 'application/json', dataType: 'json',
+      data: JSON.stringify({ ...(Array.isArray(data) ? { flows: data } : data), dryRun: true }) })
+      .done((r) => {
+        renderReport(r);
+        if (r.ok) { importData = data; $('#btnDoImport').prop('disabled', false); }
+        $('#importName').prop('disabled', r.report.length > 1);
+      })
+      .fail((xhr) => renderReport({ parseError: (xhr.responseJSON && xhr.responseJSON.error) || xhr.statusText }));
+  }
+
+  function renderReport(r) {
+    if (r.parseError) {
+      return $('#importReport').html(`<div class="alert alert-danger small mb-0"><i class="bi bi-x-circle"></i> JSON inválido: ${esc(r.parseError)}</div>`);
+    }
+    $('#importReport').html(r.report.map((f) => {
+      const cls = f.errors.length ? 'danger' : f.warnings.length ? 'warning' : 'success';
+      const icon = f.errors.length ? 'x-circle' : f.warnings.length ? 'exclamation-triangle' : 'check-circle';
+      const items = [...f.errors.map((m) => `<li class="text-danger">${esc(m)}</li>`), ...f.warnings.map((m) => `<li>${esc(m)}</li>`)].join('');
+      return `<div class="alert alert-${cls} small py-2 mb-2">
+        <i class="bi bi-${icon}"></i> <b>${esc(f.name)}</b> — ${f.nodes} nós
+        ${f.errors.length ? ' · não pode ser importado' : ' · pronto para importar'}
+        ${items ? `<ul class="mb-0 mt-1 ps-3">${items}</ul>` : ''}
+      </div>`;
+    }).join(''));
+  }
+
+  $('#btnDoImport').on('click', function () {
+    if (!importData) return;
+    const $btn = $(this).prop('disabled', true);
+    const body = { ...(Array.isArray(importData) ? { flows: importData } : importData), active: $('#importActive').is(':checked') };
+    const name = $('#importName').val().trim();
+    if (name) body.name = name;
+    api('POST', '/workflows/import', body)
+      .done((r) => {
+        importModal.hide();
+        toast(r.created.length === 1 ? 'Fluxo importado' : `${r.created.length} fluxos importados`);
+        if (r.created.length === 1) location.href = '/editor/' + r.created[0].id;
+        else loadFlows();
+      })
+      .fail((xhr) => { if (xhr.responseJSON && xhr.responseJSON.report) renderReport(xhr.responseJSON); })
+      .always(() => $btn.prop('disabled', !importData));
   });
 
   // ------------------------------------------------ variáveis

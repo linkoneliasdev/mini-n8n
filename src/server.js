@@ -178,6 +178,93 @@ api.post('/workflows', wrap(async (req, res) => {
   res.status(201).json(withUrl(rows[0]));
 }));
 
+// ----------------------------------------------------------------- importação de JSON exportado
+const NODE_TYPES = Object.keys(require('./nodes')).filter((k) => !k.startsWith('_'));
+
+/** Valida um fluxo exportado. Devolve { flow, errors, warnings, varsUsed }. */
+function analyzeFlow(data, globalKeys) {
+  const errors = [], warnings = [];
+  if (!data || typeof data !== 'object' || Array.isArray(data)) return { errors: ['Não é um objeto de fluxo'], warnings };
+  const nodes = data.nodes, edges = data.edges ?? [];
+  if (!Array.isArray(nodes) || !nodes.length) errors.push('Campo "nodes" ausente ou vazio');
+  if (!Array.isArray(edges)) errors.push('Campo "edges" precisa ser uma lista');
+  if (errors.length) return { errors, warnings };
+
+  const ids = new Set();
+  nodes.forEach((n, i) => {
+    if (!n || typeof n !== 'object') return errors.push(`Nó #${i + 1} inválido`);
+    const label = n.name ? `"${n.name}"` : `#${i + 1}`;
+    if (!n.id) errors.push(`Nó ${label} sem id`);
+    else if (ids.has(n.id)) errors.push(`id de nó repetido: ${n.id}`);
+    else ids.add(n.id);
+    if (!NODE_TYPES.includes(n.type)) errors.push(`Nó ${label} tem tipo desconhecido: ${n.type} (versão diferente do mini-n8n?)`);
+  });
+  const triggers = nodes.filter((n) => n && n.type === 'webhook').length;
+  if (!triggers) errors.push('O fluxo não tem nó Webhook (gatilho)');
+  if (triggers > 1) warnings.push('Há mais de um nó Webhook; só o primeiro é usado como gatilho');
+  const names = nodes.map((n) => n && n.name).filter(Boolean);
+  const dupNames = [...new Set(names.filter((x, i) => names.indexOf(x) !== i))];
+  if (dupNames.length) warnings.push(`Nomes de nó repetidos (atrapalha $node["..."]): ${dupNames.join(', ')}`);
+
+  const validEdges = edges.filter((e) => e && ids.has(e.from) && ids.has(e.to));
+  if (validEdges.length !== edges.length) warnings.push(`${edges.length - validEdges.length} ligação(ões) apontando para nós inexistentes foram descartadas`);
+
+  // $vars usadas no fluxo que não existem nem no fluxo nem nas variáveis globais deste servidor
+  const text = JSON.stringify(nodes);
+  const varsUsed = [...new Set([...text.matchAll(/\$vars(?:\.([A-Za-z_]\w*)|\[\\?["']([^"'\\]+)\\?["']\])/g)].map((m) => m[1] || m[2]))].sort();
+  const flowVars = data.variables && typeof data.variables === 'object' ? data.variables : {};
+  const missingVars = varsUsed.filter((k) => !(k in flowVars) && !globalKeys.has(k));
+  if (missingVars.length) warnings.push(`Variáveis globais usadas e não cadastradas neste servidor: ${missingVars.join(', ')} (crie na aba "Variáveis globais")`);
+
+  return {
+    errors, warnings, varsUsed, missingVars,
+    flow: { name: String(data.name || 'Importado').slice(0, 200), nodes, edges: validEdges, variables: flowVars },
+  };
+}
+
+// body: { flows: [...] | flow: {...}, dryRun?, active?, name? }  (aceita também o JSON exportado direto)
+api.post('/workflows/import', wrap(async (req, res) => {
+  const b = req.body || {};
+  let list = Array.isArray(b) ? b : Array.isArray(b.flows) ? b.flows : b.flow ? [b.flow] : b.nodes ? [b] : [];
+  if (!list.length) throw httpError(400, 'Nenhum fluxo encontrado no JSON (esperado um objeto com "nodes" e "edges")');
+  if (list.length > 100) throw httpError(400, 'Máximo de 100 fluxos por importação');
+  const { rows: g } = await db.query('SELECT key FROM variables');
+  const globalKeys = new Set(g.map((r) => r.key));
+  const results = list.map((d) => analyzeFlow(d, globalKeys));
+  const report = results.map((r, i) => ({
+    name: r.flow ? r.flow.name : (list[i] && list[i].name) || `Fluxo #${i + 1}`,
+    nodes: r.flow ? r.flow.nodes.length : 0,
+    errors: r.errors, warnings: r.warnings, missingVars: r.missingVars || [],
+  }));
+  if (b.dryRun || results.some((r) => r.errors.length)) {
+    return res.status(b.dryRun ? 200 : 400).json({
+      ok: !results.some((r) => r.errors.length), report,
+      ...(b.dryRun ? {} : { error: 'O JSON tem erros; nada foi importado' }),
+    });
+  }
+  const created = [];
+  const client = await db.pool.connect();
+  try {
+    await client.query('BEGIN');
+    for (const r of results) {
+      const f = r.flow;
+      const name = list.length === 1 && b.name ? String(b.name) : f.name;
+      const { rows } = await client.query(
+        'INSERT INTO workflows(name, webhook_token, nodes, edges, variables, active) VALUES ($1,$2,$3,$4,$5,$6) RETURNING *',
+        [name, newToken(), JSON.stringify(f.nodes), JSON.stringify(f.edges), JSON.stringify(f.variables), b.active === true]
+      );
+      created.push(withUrl(rows[0]));
+    }
+    await client.query('COMMIT');
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw err;
+  } finally {
+    client.release();
+  }
+  res.status(201).json({ ok: true, report, created });
+}));
+
 api.get('/workflows/:id', wrap(async (req, res) => res.json(withUrl(await getWf(req.params.id)))));
 
 api.put('/workflows/:id', wrap(async (req, res) => {

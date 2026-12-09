@@ -32,9 +32,7 @@
       <div class="d-flex gap-2 mb-3">
         <input type="text" class="form-control" id="search" placeholder="Buscar fluxo..." style="max-width:300px">
         <div class="ms-auto d-flex gap-2">
-          <label class="btn btn-outline-secondary mb-0"><i class="bi bi-upload"></i> Importar
-            <input type="file" id="importFile" accept=".json" hidden>
-          </label>
+          <button class="btn btn-outline-secondary" id="btnImport"><i class="bi bi-upload"></i> Importar JSON</button>
           <button class="btn btn-primary" id="btnNew"><i class="bi bi-plus-lg"></i> Novo fluxo</button>
         </div>
       </div>
@@ -66,6 +64,46 @@
           <thead class="table-light"><tr><th style="width:25%">Nome</th><th>Valor</th><th style="width:170px">Atualizado</th><th style="width:100px"></th></tr></thead>
           <tbody id="varRows"></tbody>
         </table>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- MODAL IMPORTAR -->
+<div class="modal fade" id="importModal" tabindex="-1">
+  <div class="modal-dialog modal-lg modal-dialog-scrollable">
+    <div class="modal-content">
+      <div class="modal-header">
+        <h5 class="modal-title"><i class="bi bi-upload"></i> Importar fluxo (JSON)</h5>
+        <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+      </div>
+      <div class="modal-body">
+        <div class="d-flex align-items-center gap-2 mb-2">
+          <label class="btn btn-sm btn-outline-primary mb-0"><i class="bi bi-folder2-open"></i> Escolher arquivo .json
+            <input type="file" id="importFile" accept=".json,application/json" multiple hidden>
+          </label>
+          <span class="small text-muted" id="importFileName">ou cole o JSON exportado abaixo (pode arrastar o arquivo pra caixa)</span>
+        </div>
+        <textarea class="form-control mono small" id="importText" rows="12" spellcheck="false" placeholder='{ "name": "Meu fluxo", "nodes": [...], "edges": [...] }'></textarea>
+        <div class="row g-2 mt-2">
+          <div class="col-md-8">
+            <input class="form-control form-control-sm" id="importName" placeholder="Nome do fluxo (opcional, usa o do arquivo)">
+          </div>
+          <div class="col-md-4 d-flex align-items-center">
+            <div class="form-check form-switch mb-0">
+              <input class="form-check-input" type="checkbox" id="importActive">
+              <label class="form-check-label small" for="importActive">Já importar ativo</label>
+            </div>
+          </div>
+        </div>
+        <div id="importReport" class="mt-3"></div>
+        <div class="small text-muted mt-2">
+          O fluxo importado ganha uma <b>URL de webhook nova</b>. Variáveis globais (<code>$vars</code>) não vão no arquivo: cadastre-as neste servidor.
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-outline-secondary" data-bs-dismiss="modal">Cancelar</button>
+        <button class="btn btn-primary" id="btnDoImport" disabled><i class="bi bi-check-lg"></i> Importar</button>
       </div>
     </div>
   </div>

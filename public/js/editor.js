@@ -342,10 +342,7 @@ $(function () {
   $('#wfActive').on('change', () => setDirty(true));
   $('#btnSave').on('click', save);
   $('#btnCopyUrl').on('click', () => copy($('#wfUrl').val()));
-  $('#btnExport').on('click', () => {
-    const p = payload();
-    download(`${p.name.replace(/[^\w-]+/g, '_')}.json`, JSON.stringify({ name: p.name, nodes: p.nodes, edges: p.edges, variables: p.variables }, null, 2));
-  });
+  $('#btnExport').on('click', () => App.exportFlow(payload()));
 
   // ================================================================ modal do nó
   const nodeModal = new bootstrap.Modal('#nodeModal');

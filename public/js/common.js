@@ -50,7 +50,13 @@ window.App = (function () {
     setTimeout(() => URL.revokeObjectURL(a.href), 1000);
   }
 
+  /** Baixa o fluxo no formato aceito pelo "Importar JSON". */
+  function exportFlow(wf) {
+    const data = { _mini_n8n: 1, exportedAt: new Date().toISOString(), name: wf.name, nodes: wf.nodes, edges: wf.edges, variables: wf.variables || {} };
+    download(`${String(wf.name || 'fluxo').replace(/[^\w-]+/g, '_')}.json`, JSON.stringify(data, null, 2));
+  }
+
   function confirmDlg(msg) { return window.confirm(msg); }
 
-  return { api, toast, esc, copy, fmtDate, download, confirm: confirmDlg };
+  return { api, toast, esc, copy, fmtDate, download, exportFlow, confirm: confirmDlg };
 })();
