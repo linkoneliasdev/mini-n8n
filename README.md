@@ -91,6 +91,10 @@ com senha aleatória, gera o `.env` e mostra no final a URL e a senha do painel.
 
 Sem domínio ou sem HTTPS: `SKIP_SSL=1 sudo bash install.sh IP_DA_VPS`
 
+**VPS que já tem aaPanel, CloudPanel, Plesk, outros sites etc.?** Use o mesmo comando: o instalador detecta
+o painel e não mexe em nada que já existe (não instala Nginx/SSL, usa Node próprio e uma porta livre). No final
+ele mostra como criar o proxy reverso no painel. Detalhes em [docs/INSTALACAO.md](docs/INSTALACAO.md).
+
 Comandos úteis:
 
 ```bash

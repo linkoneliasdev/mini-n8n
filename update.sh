@@ -36,6 +36,8 @@ main() {
   done
 
   cd "$APP_DIR"
+  # instalação em modo painel: Node próprio dentro do projeto
+  [ -x "$APP_DIR/.runtime/node/bin/node" ] && export PATH="$APP_DIR/.runtime/node/bin:$PATH"
 
   # ------------------------------------------------------------ trava (evita 2 updates juntos)
   STATE_DIR="$APP_DIR/.update"
@@ -108,10 +110,16 @@ main() {
   cp .env "backups/env-$STAMP"; chmod 600 "backups/env-$STAMP"
   if [ -z "${SKIP_BACKUP:-}" ]; then
     green "==> Backup do banco"
-    command -v pg_dump >/dev/null || { red "pg_dump não encontrado (apt-get install -y postgresql-client). Use SKIP_BACKUP=1 para pular."; exit 1; }
+    { command -v pg_dump >/dev/null || [ -x /www/server/pgsql/bin/pg_dump ]; } || { red "pg_dump não encontrado (apt-get install -y postgresql-client). Use SKIP_BACKUP=1 para pular."; exit 1; }
     load_db_env
     # usa o pg_dump mais novo instalado (precisa ser >= versão do servidor Postgres)
-    local PG_DUMP; PG_DUMP="$(ls -1d /usr/lib/postgresql/*/bin/pg_dump 2>/dev/null | sort -V | tail -1)"
+    # (inclui o Postgres do aaPanel em /www/server/pgsql)
+    local PG_DUMP="" c v best=0
+    for c in /usr/lib/postgresql/*/bin/pg_dump /www/server/pgsql/bin/pg_dump "$(command -v pg_dump || true)"; do
+      [ -x "$c" ] || continue
+      v="$("$c" --version 2>/dev/null | grep -oE '[0-9]+' | head -1)"
+      if [ "${v:-0}" -gt "$best" ]; then best="$v"; PG_DUMP="$c"; fi
+    done
     PG_DUMP="${PG_DUMP:-pg_dump}"
     if ! "$PG_DUMP" --format=custom --no-owner --file="backups/db-$STAMP.dump" "${PG_ARGS[@]}"; then
       rm -f "backups/db-$STAMP.dump"

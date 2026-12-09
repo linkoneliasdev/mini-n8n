@@ -61,6 +61,32 @@ O instalador:
 - cria o banco com uma senha aleatória e gera o arquivo de configuração (`.env`);
 - configura o sistema para iniciar sozinho quando a VPS reiniciar.
 
+#### VPS que já tem painel ou outros sites (aaPanel, CloudPanel, CyberPanel, HestiaCP, Plesk, Coolify...)
+
+Pode usar o **mesmo comando**. O instalador detecta o painel (ou qualquer servidor web já usando as
+portas 80/443) e entra no **modo painel**, que não altera nada do que já existe:
+
+| | VPS limpa | Modo painel |
+|---|---|---|
+| Nginx / SSL | instala e configura | **não instala**: o SSL fica com o painel |
+| Firewall | libera 80/443 (se o ufw estiver ativo) | **não mexe** |
+| Node.js | Node 22 do sistema | **Node próprio** em `/var/www/mini-n8n/.runtime` (o do sistema/painel continua igual) |
+| Processo | PM2 | **serviço systemd** `mini-n8n` (não usa o PM2 que já exista) |
+| Porta interna | 3000 | 3000 ou a **próxima livre** |
+| PostgreSQL | instala | usa o que já existe (só cria o banco `mini_n8n`) ou instala um próprio **em outra porta** se o existente for do painel |
+
+No final ele mostra (e salva em `/var/www/mini-n8n/PROXY-PAINEL.txt`) o passo a passo para o seu painel.
+É só **criar um site com proxy reverso** apontando para `http://127.0.0.1:PORTA`. No aaPanel:
+
+1. **Website → Add site** com o domínio (sem banco, PHP: *Static*)
+2. Abra o site → **Reverse proxy → Add** → Target URL: `http://127.0.0.1:PORTA`
+3. Aba **SSL → Let's Encrypt** → Apply → ative **Force HTTPS**
+
+No modo painel os comandos são `systemctl restart mini-n8n` e `journalctl -u mini-n8n -f` (logs)
+no lugar do `pm2`. Atualizar pelo painel funciona igual.
+
+Para forçar um modo: `MODE=panel` ou `MODE=standalone` antes do `bash`.
+
 Leva de 3 a 5 minutos. No final aparece algo assim:
 
 ```
@@ -142,7 +168,8 @@ pm2 start mini-n8n
 | "Falha no SSL" na instalação | O domínio ainda não aponta para a VPS. Confira o DNS e rode `certbot --nginx -d seu.dominio.com` |
 | Esqueci a senha do painel | `grep ADMIN_ /var/www/mini-n8n/.env` |
 | Quero trocar a senha | Edite `ADMIN_PASSWORD` no `.env` e rode `pm2 restart mini-n8n` |
-| Painel não abre | `pm2 status` e `pm2 logs mini-n8n` para ver o erro |
+| Painel não abre | `pm2 status` e `pm2 logs mini-n8n` (modo painel: `systemctl status mini-n8n` e `journalctl -u mini-n8n -n 100`) |
+| Modo painel: domínio dá erro 502/404 | Falta o proxy reverso no painel. Veja a porta em `grep ^PORT= /var/www/mini-n8n/.env` e o passo a passo em `PROXY-PAINEL.txt` |
 | "Arquivos do sistema foram alterados manualmente" | Alguém editou o código no servidor. `cd /var/www/mini-n8n && sudo FORCE=1 bash update.sh` guarda essas edições (`git stash`) e atualiza |
 | "Não foi possível fazer o backup do banco" (version mismatch) | Instale o cliente do Postgres na versão do servidor, ex: `apt-get install -y postgresql-client-16` |
 | "O mini-n8n já está instalado" ao rodar o instalador | Já está instalado; para atualizar use o painel ou `update.sh`. Para mudar domínio/SSL: `sudo bash /var/www/mini-n8n/install.sh novo.dominio.com email` |
@@ -153,7 +180,9 @@ pm2 start mini-n8n
 |---|---|---|
 | `INSTALL_DIR` | `/var/www/mini-n8n` | Pasta de instalação |
 | `SKIP_SSL=1` | (desligado) | Instala sem HTTPS |
-| `APP_PORT_INTERNAL` | `3000` | Porta interna do Node (o Nginx fica na 80/443) |
+| `APP_PORT_INTERNAL` | `3000` | Porta interna do Node (o Nginx fica na 80/443). Se estiver ocupada, usa a próxima livre |
+| `MODE` | detectado | `panel` (VPS com painel/outros sites) ou `standalone` (VPS limpa) |
+| `APP_HOST` | `127.0.0.1` | Endereço em que o Node escuta (ex: `0.0.0.0` se o proxy do painel roda em Docker) |
 | `REPO_URL` / `BRANCH` | este repositório / `main` | Instalar a partir de um fork ou de outra branch |
 
 Exemplo: `curl -fsSL .../install.sh | sudo INSTALL_DIR=/opt/mini-n8n bash`
