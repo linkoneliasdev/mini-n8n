@@ -18,6 +18,7 @@ Ideal para intermediar APIs (ex: sua API de WhatsApp) sem obrigar ninguém a ins
 - Cada fluxo já nasce com **URL de webhook** própria (e um ponto de partida: Webhook → Responder)
 - Caminho do webhook personalizável (ex: `/webhook/whatsapp-entrada`)
 - Histórico de **execuções** com entrada/saída de cada nó, e modo "ao vivo"
+- **Modo debug** (switch no editor): acompanha cada execução passo a passo, ao vivo (veja abaixo)
 - Ao configurar um nó, você vê os dados que chegaram e **clica no campo para inserir a expressão**
 - Variáveis globais (`$vars`), variáveis por fluxo e variáveis definidas durante a execução
 - Botão **Testar** que simula uma chamada (funciona sem salvar e com o fluxo inativo)
@@ -68,6 +69,26 @@ Em JSON, use entre aspas: `{"dados": "{{ $json.body }}"}` → vira um objeto de 
 - **Nó Responder** (padrão): responde quando o fluxo passa por um nó *Responder*; se não houver nenhum, responde com a saída do último nó
 - **Último nó**: espera o fluxo terminar e devolve a saída do último nó
 - **Imediato**: responde `200 {ok, executionId}` na hora e processa em segundo plano (bom para webhooks de WhatsApp, que exigem resposta rápida)
+
+### Modo debug
+
+Ligue o switch **Debug** no topo do editor (fica salvo no fluxo). Aparece um painel embaixo do canvas que
+segue sozinho a execução mais recente, **enquanto ela roda**:
+
+- **Linha do tempo** com cada passo na ordem: nó, tempo, saída escolhida (ex: IF → verdadeiro), item do Loop,
+  erro, e onde o caminho terminou (saída sem nó ligado)
+- Para cada passo: **entrada**, **saída** e os **detalhes**: requisição que o HTTP enviou (URL, headers, body;
+  tokens aparecem cortados), condições do IF com os valores comparados, casos do Switch, resposta montada pelo
+  Responder, chave da Sessão e `$vars` alteradas
+- **Resposta enviada** ao chamador do webhook (status, body, motivo e em quanto tempo) e o **fim** da execução
+  (sucesso/erro, duração, nós que não rodaram)
+- Requisições que chegam e **não executam** (fluxo inativo, método recusado, mensagem repetida) também aparecem
+- No canvas, cada nó mostra o número do passo; os que não rodaram ficam apagados. ↑/↓ andam pelos passos
+- **Repetir**: roda de novo com a mesma entrada, usando o fluxo como está na tela (mesmo sem salvar): receba um
+  webhook real uma vez e vá ajustando os nós em cima dele
+
+Testes pelo botão **Testar** sempre gravam os detalhes. Desligue o debug em fluxos de muito volume: ele grava
+mais coisa no banco a cada execução.
 
 ---
 

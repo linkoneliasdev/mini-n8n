@@ -39,11 +39,11 @@ const TOKEN_RE = /^[A-Za-z0-9_-]{3,100}$/;
 
 // ================================================================= WEBHOOK (público)
 async function handleWebhook(req, res) {
+  const t0 = Date.now();
   try {
     const { rows } = await db.query('SELECT * FROM workflows WHERE webhook_token = $1', [req.params.token]);
     const wf = rows[0];
     if (!wf) return res.status(404).json({ error: 'Webhook não encontrado' });
-    if (!wf.active) return res.status(404).json({ error: 'Fluxo inativo' });
 
     const triggerData = {
       method: req.method,
@@ -55,10 +55,17 @@ async function handleWebhook(req, res) {
       receivedAt: new Date().toISOString(),
     };
 
+    // requisição que não vai executar o fluxo: no modo debug fica registrada mesmo assim
+    const reject = (status, body, reason) => {
+      if (wf.debug) engine.recordIgnored(wf, triggerData, reason, { status, body, ms: Date.now() - t0, motivo: reason }).catch(() => {});
+      return res.status(status).json(body);
+    };
+    if (!wf.active) return reject(404, { error: 'Fluxo inativo' }, 'Fluxo inativo: a requisição chegou mas o fluxo não foi executado (ligue o "Ativo")');
+
     const trigger = (wf.nodes || []).find((n) => n.type === 'webhook') || { params: {} };
     const tp = trigger.params || {};
     if (tp.method && tp.method !== 'ANY' && tp.method !== req.method) {
-      return res.status(405).json({ error: `Método ${req.method} não permitido. Use ${tp.method}.` });
+      return reject(405, { error: `Método ${req.method} não permitido. Use ${tp.method}.` }, `Método ${req.method} recusado: o Webhook aceita só ${tp.method}`);
     }
 
     // chaves de fila / duplicidade calculadas a partir do que chegou (ex: {{ $json.body.telefone }})
@@ -70,12 +77,12 @@ async function handleWebhook(req, res) {
     if (tp.dedupe) {
       const dk = keyOf(tp.dedupeKey);
       if (dk && isDuplicate(`${wf.id}:${dk}`, (parseFloat(tp.dedupeMinutes) || 10) * 60000)) {
-        return res.status(200).json({ ok: true, duplicate: true, ignored: 'mensagem repetida' });
+        return reject(200, { ok: true, duplicate: true, ignored: 'mensagem repetida' }, `Mensagem repetida ignorada (chave "${dk}" já vista nos últimos ${parseFloat(tp.dedupeMinutes) || 10} min)`);
       }
     }
     const qk = tp.queue ? keyOf(tp.queueKey) : '';
     const exec = await engine.start(wf, triggerData, 'webhook', { lockKey: qk ? `${wf.id}:${qk}` : '' });
-    await answer(res, exec, tp.responseMode || 'respondNode', tp);
+    await answer(res, exec, tp.responseMode || 'respondNode', wf.debug ? t0 : null);
   } catch (err) {
     console.error('[webhook]', err);
     if (!res.headersSent) res.status(500).json({ error: err.message });
@@ -94,11 +101,15 @@ function isDuplicate(key, ttlMs) {
   return false;
 }
 
-/** Decide quando e o que responder ao chamador do webhook. */
-async function answer(res, exec, mode, tp) {
-  const send = (r) => {
+/**
+ * Decide quando e o que responder ao chamador do webhook.
+ * debugT0: hora de chegada da requisição quando o fluxo está em modo debug (grava o que foi respondido).
+ */
+async function answer(res, exec, mode, debugT0) {
+  const send = (r, motivo) => {
     if (res.headersSent) return;
     const status = r.status || 200;
+    if (debugT0) engine.recordReply(exec.executionId, { status, headers: r.headers || {}, body: r.body ?? null, ms: Date.now() - debugT0, motivo });
     for (const [k, v] of Object.entries(r.headers || {})) res.set(k, v);
     if (r.body === undefined || r.body === null) return res.status(status).end();
     if (typeof r.body === 'string' || typeof r.body === 'number') return res.status(status).send(String(r.body));
@@ -107,24 +118,24 @@ async function answer(res, exec, mode, tp) {
   const timeout = new Promise((r) => setTimeout(() => r('timeout'), config.webhookTimeout));
 
   if (mode === 'immediate') {
-    send({ status: 200, body: { ok: true, executionId: exec.executionId } });
+    send({ status: 200, body: { ok: true, executionId: exec.executionId } }, 'Resposta imediata (configuração do Webhook)');
     return;
   }
 
   if (mode === 'lastNode') {
     const result = await Promise.race([exec.done, timeout]);
-    if (result === 'timeout') return send({ status: 504, body: { error: 'Tempo limite', executionId: exec.executionId } });
-    if (result.status === 'error') return send({ status: 500, body: { error: result.error, executionId: exec.executionId } });
-    return send({ status: 200, body: result.lastOutput });
+    if (result === 'timeout') return send({ status: 504, body: { error: 'Tempo limite', executionId: exec.executionId } }, 'Tempo limite do webhook esgotado (o fluxo continuou rodando)');
+    if (result.status === 'error') return send({ status: 500, body: { error: result.error, executionId: exec.executionId } }, 'O fluxo terminou com erro');
+    return send({ status: 200, body: result.lastOutput }, 'Saída do último nó executado');
   }
 
   // respondNode (padrão): espera um nó "Responder"; se o fluxo acabar sem ele, devolve a última saída
   const resp = await Promise.race([exec.response, timeout]);
-  if (resp === 'timeout') return send({ status: 504, body: { error: 'Tempo limite', executionId: exec.executionId } });
-  if (resp) return send(resp);
+  if (resp === 'timeout') return send({ status: 504, body: { error: 'Tempo limite', executionId: exec.executionId } }, 'Tempo limite do webhook esgotado antes de um nó Responder (o fluxo continuou rodando)');
+  if (resp) return send(resp, resp.status === 500 && resp.body && resp.body.node ? `Erro no nó "${resp.body.node}"` : 'Nó Responder');
   const result = await exec.done;
-  if (result.status === 'error') return send({ status: 500, body: { error: result.error, executionId: exec.executionId } });
-  send({ status: 200, body: result.lastOutput });
+  if (result.status === 'error') return send({ status: 500, body: { error: result.error, executionId: exec.executionId } }, 'O fluxo terminou com erro');
+  send({ status: 200, body: result.lastOutput }, 'Nenhum nó Responder executou: devolvida a saída do último nó');
 }
 
 app.all(`/${config.webhookPath}/:token`, rawBody, handleWebhook);
@@ -328,6 +339,13 @@ api.post('/workflows/:id/duplicate', wrap(async (req, res) => {
   res.status(201).json(withUrl(rows[0]));
 }));
 
+// Liga/desliga o modo debug sem salvar o resto do fluxo
+api.patch('/workflows/:id/debug', wrap(async (req, res) => {
+  const { rows } = await db.query('UPDATE workflows SET debug=$2 WHERE id=$1 RETURNING id, debug', [req.params.id, !!(req.body && req.body.debug)]);
+  if (!rows[0]) throw httpError(404, 'Fluxo não encontrado');
+  res.json(rows[0]);
+}));
+
 api.post('/workflows/:id/regenerate-token', wrap(async (req, res) => {
   const { rows } = await db.query('UPDATE workflows SET webhook_token=$2, updated_at=NOW() WHERE id=$1 RETURNING *', [req.params.id, newToken()]);
   res.json(withUrl(rows[0]));
@@ -367,7 +385,8 @@ api.post('/workflows/:id/run', wrap(async (req, res) => {
 api.get('/workflows/:id/executions', wrap(async (req, res) => {
   const limit = Math.min(parseInt(req.query.limit, 10) || 50, 500);
   const { rows } = await db.query(
-    `SELECT id, status, mode, error, started_at, finished_at,
+    `SELECT id, status, mode, error, started_at, finished_at, debug,
+            input->>'method' AS method, input->>'path' AS path,
             EXTRACT(EPOCH FROM (finished_at - started_at)) * 1000 AS ms
      FROM executions WHERE workflow_id=$1 ORDER BY id DESC LIMIT $2`,
     [req.params.id, limit]

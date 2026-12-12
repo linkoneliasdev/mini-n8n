@@ -19,6 +19,10 @@
     <input class="form-check-input" type="checkbox" id="wfActive">
     <label class="form-check-label small" for="wfActive">Ativo</label>
   </div>
+  <div class="form-check form-switch mb-0 ms-2" title="Modo debug: mostra o passo a passo das execuções (ao vivo), com o que cada nó recebeu, resolveu, enviou e respondeu">
+    <input class="form-check-input" type="checkbox" id="wfDebug">
+    <label class="form-check-label small" for="wfDebug"><i class="bi bi-bug"></i> Debug</label>
+  </div>
   <div class="input-group input-group-sm ms-3" style="max-width:480px">
     <span class="input-group-text bg-secondary text-white border-secondary"><i class="bi bi-broadcast"></i></span>
     <input id="wfUrl" class="form-control mono bg-dark text-info border-secondary" readonly>
@@ -51,6 +55,7 @@
     </div>
   </div>
 
+  <div class="canvas-col">
   <!-- CANVAS -->
   <div id="canvas">
     <div id="stage">
@@ -62,6 +67,33 @@
       <button class="btn btn-light btn-sm" id="zoomFit" title="Centralizar"><i class="bi bi-fullscreen"></i></button>
     </div>
     <div class="canvas-hint" id="execHint"></div>
+  </div>
+
+  <!-- DEBUG -->
+  <div id="debugPanel">
+    <div class="dbg-resize" title="Arraste para mudar a altura"></div>
+    <div class="dbg-head">
+      <span class="dbg-title"><i class="bi bi-bug-fill"></i> Debug</span>
+      <div id="dbgSummary" class="dbg-summary"></div>
+      <div class="ms-auto d-flex gap-1 align-items-center flex-shrink-0">
+        <div class="form-check form-switch small mb-0 me-1" title="Mostra automaticamente cada execução nova assim que ela começa">
+          <input class="form-check-input" type="checkbox" id="dbgFollow" checked>
+          <label class="form-check-label" for="dbgFollow">seguir a última</label>
+        </div>
+        <div class="btn-group btn-group-sm">
+          <button class="btn btn-light border" id="dbgOlder" title="Execução anterior"><i class="bi bi-chevron-left"></i></button>
+          <button class="btn btn-light border" id="dbgNewer" title="Próxima execução"><i class="bi bi-chevron-right"></i></button>
+        </div>
+        <button class="btn btn-sm btn-warning" id="dbgReplay" title="Roda de novo com a mesma entrada, usando o fluxo como está na tela (mesmo sem salvar)"><i class="bi bi-arrow-repeat"></i> Repetir</button>
+        <button class="btn btn-sm btn-light border" id="dbgCopy" title="Copiar a execução inteira como JSON"><i class="bi bi-clipboard"></i></button>
+        <button class="btn btn-sm btn-light border" id="dbgMin" title="Minimizar / expandir"><i class="bi bi-chevron-down"></i></button>
+      </div>
+    </div>
+    <div class="dbg-body">
+      <div id="dbgSteps" class="dbg-steps" tabindex="0"></div>
+      <div id="dbgDetail" class="dbg-detail"></div>
+    </div>
+  </div>
   </div>
 
   <!-- EXECUÇÕES -->

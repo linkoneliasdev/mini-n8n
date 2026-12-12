@@ -3,6 +3,8 @@
  * Cada handler recebe (node, input, ctx, scope) e devolve { output, port }.
  *  - output: objeto JSON que segue para o próximo nó (vira $json lá)
  *  - port:   saída usada ('main' por padrão; 'true'/'false' no IF; 'case_N'/'default' no Switch)
+ *  - debug:  (opcional) detalhes mostrados no modo debug do editor: o que o nó resolveu/enviou
+ *  - info / logs: (opcionais) resumo e console.log
  */
 const vm = require('vm');
 const config = require('../config');
@@ -28,6 +30,21 @@ function setPath(obj, path, value) {
 function plain(v) {
   // garante objeto "normal" (valores vindos do vm têm outro prototype)
   return v === undefined ? undefined : JSON.parse(JSON.stringify(v));
+}
+
+// Mostra só o começo de valores sensíveis no modo debug (o log fica gravado no banco).
+const SECRET_HEADER = /authorization|token|secret|password|passwd|api[-_]?key|cookie/i;
+function maskHeaders(h) {
+  const out = {};
+  for (const [k, v] of Object.entries(h || {})) {
+    const s = String(v);
+    out[k] = SECRET_HEADER.test(k) && s.length > 12 ? `${s.slice(0, 10)}… (${s.length} caracteres)` : s;
+  }
+  return out;
+}
+function bodyPreview(body) {
+  if (typeof body !== 'string') return body;
+  try { return JSON.parse(body); } catch (_) { return body; }
 }
 
 // ------------------------------------------------------------------ webhook (gatilho)
@@ -115,6 +132,7 @@ async function http(node, input, ctx, scope) {
   }
 
   const timeout = parseInt(prm.timeout, 10) || config.nodeTimeout;
+  const request = { method, url, headers: maskHeaders(headers), ...(body !== undefined ? { body: bodyPreview(body) } : {}), timeoutMs: timeout };
   // novas tentativas: em falha de conexão, tempo esgotado, HTTP 429 e 5xx
   const retries = Math.min(Math.max(parseInt(prm.retries, 10) || 0, 0), 5);
   const retryDelay = Math.min(parseInt(prm.retryDelay, 10) || 1000, 30000);
@@ -127,6 +145,7 @@ async function http(node, input, ctx, scope) {
       if (attempt <= retries) { await sleep(retryDelay * attempt); continue; }
       const err = fetchError(e, { method, url, timeout });
       if (attempt > 1) { err.message += ` (após ${attempt} tentativas)`; err.output.attempts = attempt; }
+      err.debug = { request: { ...request, attempts: attempt } };
       throw err;
     }
     if ((res.status === 429 || res.status >= 500) && attempt <= retries) {
@@ -149,9 +168,10 @@ async function http(node, input, ctx, scope) {
   if (!res.ok && prm.failOnError) {
     const err = new Error(`HTTP ${res.status} em ${method} ${url}${attempt > 1 ? ` (após ${attempt} tentativas)` : ''}`);
     err.output = output;
+    err.debug = { request: { ...request, attempts: attempt } };
     throw err;
   }
-  return { output, info: attempt > 1 ? `${attempt} tentativas` : undefined };
+  return { output, info: attempt > 1 ? `${attempt} tentativas` : undefined, debug: { request: { ...request, attempts: attempt } } };
 }
 
 // ------------------------------------------------------------------ Set (definir campos / variáveis)
@@ -191,7 +211,7 @@ async function set(node, input, ctx, scope) {
       }
     }
   }
-  return { output: out };
+  return { output: out, debug: { campos: assigned, ...(prm.saveTo && prm.saveTo !== 'none' ? { salvoEm: prm.saveTo === 'global' ? 'variáveis globais' : 'variáveis da execução' } : {}) } };
 }
 
 // ------------------------------------------------------------------ Code (JavaScript)
@@ -249,9 +269,17 @@ function compare(left, op, right) {
 async function ifNode(node, input, ctx, scope) {
   const prm = p(node);
   const conds = prm.conditions || [];
-  const results = conds.map((c) => compare(resolveString(c.left ?? '', scope), c.op || 'equals', resolveString(c.right ?? '', scope)));
+  const checks = conds.map((c) => {
+    const left = resolveString(c.left ?? '', scope), right = resolveString(c.right ?? '', scope), op = c.op || 'equals';
+    return { left, op, right, result: compare(left, op, right) };
+  });
+  const results = checks.map((c) => c.result);
   const pass = results.length === 0 ? false : prm.combine === 'or' ? results.some(Boolean) : results.every(Boolean);
-  return { output: input, port: pass ? 'true' : 'false' };
+  return {
+    output: input,
+    port: pass ? 'true' : 'false',
+    debug: { combinar: prm.combine === 'or' ? 'OU (alguma)' : 'E (todas)', condicoes: checks, resultado: pass },
+  };
 }
 
 // ------------------------------------------------------------------ Switch
@@ -259,18 +287,22 @@ async function switchNode(node, input, ctx, scope) {
   const prm = p(node);
   const value = toText(resolveString(prm.value ?? '', scope));
   const cases = prm.cases || [];
+  const tested = [];
   for (let i = 0; i < cases.length; i++) {
     const c = cases[i] || {};
-    if (compare(value, c.op || 'equals', resolveString(c.value ?? '', scope))) return { output: input, port: `case_${i}` };
+    const cv = resolveString(c.value ?? '', scope), op = c.op || 'equals';
+    const match = compare(value, op, cv);
+    tested.push({ caso: i + 1, op, valor: cv, result: match });
+    if (match) return { output: input, port: `case_${i}`, debug: { valor: value, casos: tested, escolhido: `caso ${i + 1}` } };
   }
-  return { output: input, port: 'default' };
+  return { output: input, port: 'default', debug: { valor: value, casos: tested, escolhido: 'padrão (nenhum caso bateu)' } };
 }
 
 // ------------------------------------------------------------------ Delay
 async function delay(node, input, ctx, scope) {
   const ms = Math.min(parseInt(resolveString(String(p(node).ms ?? 1000), scope), 10) || 0, 10 * 60 * 1000);
   await new Promise((r) => setTimeout(r, ms));
-  return { output: input };
+  return { output: input, debug: { esperouMs: ms } };
 }
 
 // ------------------------------------------------------------------ Respond to Webhook
@@ -283,7 +315,11 @@ async function respond(node, input, ctx, scope) {
   let body = prm.body && String(prm.body).trim() ? resolveJsonText(prm.body, scope) : input;
   body = plain(body);
   const sent = ctx.respond({ status, headers, body });
-  return { output: input, info: sent ? 'resposta enviada' : 'resposta já havia sido enviada' };
+  return {
+    output: input,
+    info: sent ? 'resposta enviada' : 'resposta já havia sido enviada',
+    debug: { resposta: { status, headers, body }, enviada: sent },
+  };
 }
 
 // ------------------------------------------------------------------ Sessão (memória por contato)
@@ -309,7 +345,7 @@ async function session(node, input, ctx, scope) {
 
   if (op === 'delete') {
     await db.query('DELETE FROM sessions WHERE key=$1', [full]);
-    return { output: { ...base, session: {}, sessionExists: false, sessionKey: k }, info: 'sessão apagada' };
+    return { output: { ...base, session: {}, sessionExists: false, sessionKey: k }, info: 'sessão apagada', debug: { chave: full } };
   }
 
   let data = await readSession(full);
@@ -319,7 +355,7 @@ async function session(node, input, ctx, scope) {
     if (existed && prm.touch && ttlMin > 0) {
       await db.query('UPDATE sessions SET expires_at = NOW() + make_interval(secs => $2::float8 * 60) WHERE key=$1', [full, ttlMin]);
     }
-    return { output: { ...base, session: data || {}, sessionExists: existed, sessionKey: k }, info: existed ? 'sessão encontrada' : 'sessão nova (vazia)' };
+    return { output: { ...base, session: data || {}, sessionExists: existed, sessionKey: k }, info: existed ? 'sessão encontrada' : 'sessão nova (vazia)', debug: { chave: full } };
   }
 
   // set
@@ -338,7 +374,7 @@ async function session(node, input, ctx, scope) {
      ON CONFLICT (key) DO UPDATE SET data=EXCLUDED.data, expires_at=EXCLUDED.expires_at, updated_at=NOW()`,
     [full, prm.scope === 'global' ? null : ctx.workflowId, JSON.stringify(data), ttlMin]
   );
-  return { output: { ...base, session: data, sessionExists: true, sessionKey: k }, info: existed ? 'sessão atualizada' : 'sessão criada' };
+  return { output: { ...base, session: data, sessionExists: true, sessionKey: k }, info: existed ? 'sessão atualizada' : 'sessão criada', debug: { chave: full, expiraEmMin: ttlMin || null } };
 }
 
 // ------------------------------------------------------------------ Executar outro fluxo
@@ -368,7 +404,7 @@ async function subflow(node, input, ctx, scope) {
   let out = r.response ? r.response.body : r.lastOutput;
   out = plain(out);
   if (out === null || out === undefined || typeof out !== 'object') out = { value: out };
-  return { output: out, info: `fluxo "${wf.name}" · execução #${exec.executionId}` };
+  return { output: out, info: `fluxo "${wf.name}" · execução #${exec.executionId}`, debug: { fluxo: { id, nome: wf.name }, execucao: exec.executionId, dadosEnviados: plain(data) } };
 }
 
 // ------------------------------------------------------------------ Agendamento (gatilho) / Loop

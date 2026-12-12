@@ -5,6 +5,11 @@
  *
  * O nó Loop é tratado aqui: para cada item ele percorre o ramo ligado na saída "item"
  * (como uma mini-execução) e depois segue pela saída "concluído" com os resultados.
+ *
+ * Modo debug (fluxo com debug ligado, ou teste pelo editor): cada passo grava também os
+ * detalhes que o nó devolve em `debug` (requisição enviada, condições avaliadas...), as
+ * variáveis alteradas e os nós desativados pulados; e o log vai sendo gravado no banco
+ * durante a execução, para o editor acompanhar ao vivo.
  */
 const db = require('./db');
 const config = require('./config');
@@ -48,6 +53,43 @@ function withLock(key, fn) {
 }
 const queueSize = () => locks.size;
 
+// ------------------------------------------------------------------ log ao vivo (modo debug)
+// Grava o log parcial no banco no máximo a cada 400ms, sempre em ordem.
+function liveWriter(executionId) {
+  let timer = null, pending = null, closed = false, chain = Promise.resolve();
+  const write = () => {
+    timer = null;
+    if (closed || !pending) return;
+    const log = JSON.stringify(pending);
+    pending = null;
+    chain = chain
+      .then(() => db.query(`UPDATE executions SET log=$2 WHERE id=$1 AND status='running'`, [executionId, log]))
+      .catch(() => {});
+  };
+  const push = (log) => {
+    if (closed) return;
+    pending = log;
+    if (!timer) timer = setTimeout(write, 400);
+  };
+  push.close = () => { closed = true; clearTimeout(timer); return chain; };
+  return push;
+}
+
+/** Guarda o que o webhook respondeu de fato ao chamador (modo debug). */
+function recordReply(executionId, reply) {
+  return db.query('UPDATE executions SET reply=$2 WHERE id=$1', [executionId, trim(reply, 50000)]).catch(() => {});
+}
+
+/** Modo debug: registra uma requisição que chegou mas não executou o fluxo (inativo, repetida...). */
+async function recordIgnored(workflow, triggerData, reason, reply) {
+  const { rows } = await db.query(
+    `INSERT INTO executions(workflow_id, status, mode, input, error, reply, debug, finished_at)
+     VALUES ($1, 'ignored', 'webhook', $2, $3, $4, TRUE, NOW()) RETURNING id`,
+    [workflow.id, trim(triggerData), reason, trim(reply, 50000)]
+  );
+  return rows[0].id;
+}
+
 /**
  * Inicia uma execução.
  * @param opts { lockKey, triggerNodeId, depth, parentExecutionId }
@@ -56,11 +98,13 @@ const queueSize = () => locks.size;
  *   - response: resolve quando um nó "Responder" é executado (ou null ao terminar sem responder)
  */
 async function start(workflow, triggerData, mode = 'webhook', opts = {}) {
+  const debug = mode === 'manual' || !!workflow.debug;
   const { rows } = await db.query(
-    'INSERT INTO executions(workflow_id, status, mode, input) VALUES ($1, $2, $3, $4) RETURNING id',
-    [workflow.id, 'running', mode, trim(triggerData)]
+    'INSERT INTO executions(workflow_id, status, mode, input, debug) VALUES ($1, $2, $3, $4, $5) RETURNING id',
+    [workflow.id, 'running', mode, trim(triggerData), debug]
   );
   const executionId = rows[0].id;
+  const live = debug ? liveWriter(executionId) : null;
 
   let resolveResponse;
   const response = new Promise((r) => { resolveResponse = r; });
@@ -75,6 +119,8 @@ async function start(workflow, triggerData, mode = 'webhook', opts = {}) {
     outputs: {},
     loop: null,
     depth: opts.depth || 0,
+    debug,
+    live,
     respond(resp) {
       if (responded) return false;
       responded = resp;
@@ -85,6 +131,7 @@ async function start(workflow, triggerData, mode = 'webhook', opts = {}) {
 
   const done = withLock(opts.lockKey, () => run(workflow, triggerData, ctx, opts.triggerNodeId)).then(async (result) => {
     if (!responded) resolveResponse(null);
+    if (live) await live.close();
     await db.query(
       `UPDATE executions SET status=$2, log=$3, error=$4, response=$5, finished_at=NOW() WHERE id=$1`,
       [executionId, result.status, JSON.stringify(result.log), result.error || null, responded ? trim(responded) : null]
@@ -156,11 +203,16 @@ async function walk(starts, st) {
 
     if (node.disabled) {
       // nó desativado: só repassa a entrada (Loop desativado segue direto para "concluído")
-      enqueue(node.type === 'loop' ? 'done' : 'main', input);
+      const port = node.type === 'loop' ? 'done' : 'main';
+      if (ctx.debug) pushLog(st, { nodeId: node.id, name: node.name, type: node.type, skipped: 'desativado', port, startedAt: new Date().toISOString() });
+      enqueue(port, input);
       continue;
     }
     const entry = { nodeId: node.id, name: node.name, type: node.type, input: trim(input), startedAt: new Date().toISOString() };
     if (ctx.loop) entry.loop = { index: ctx.loop.index, total: ctx.loop.total };
+    entry.running = true; // aparece como "executando" no log ao vivo
+    pushLog(st, entry);
+    const varsBefore = ctx.debug ? safeJson(ctx.vars) : null;
     const t0 = Date.now();
     let output, port = 'main';
     try {
@@ -176,12 +228,16 @@ async function walk(starts, st) {
       port = res.port || 'main';
       if (res.logs && res.logs.length) entry.logs = res.logs;
       if (res.info) entry.info = res.info;
+      if (ctx.debug && res.debug) entry.debug = trim(res.debug, 50000);
       entry.port = port;
     } catch (err) {
+      delete entry.running;
       entry.error = err.message;
       entry.ms = Date.now() - t0;
       if (err.output) entry.output = trim(err.output);
-      st.log.push(entry);
+      if (ctx.debug && err.debug) entry.debug = trim(err.debug, 50000);
+      if (ctx.debug) noteVars(entry, varsBefore, ctx);
+      pushLog(st);
       if (err.fatal) throw err; // limite de passos: não adianta continuar
       if (node.params && node.params.continueOnFail) {
         output = { error: err.message, ...(err.output ? { response: err.output } : {}), input };
@@ -193,14 +249,32 @@ async function walk(starts, st) {
       if (!err.nodeName) err.nodeName = node.name;
       throw err;
     }
+    delete entry.running;
     entry.ms = Date.now() - t0;
     entry.output = trim(output);
-    st.log.push(entry);
+    if (ctx.debug) noteVars(entry, varsBefore, ctx);
+    pushLog(st);
     ctx.outputs[node.name] = output;
     lastOutput = output;
     enqueue(port, output);
   }
   return lastOutput;
+}
+
+/** Adiciona uma entrada ao log (se vier) e avisa o gravador ao vivo. */
+function pushLog(st, entry) {
+  if (entry) st.log.push(entry);
+  if (st.ctx.live) st.ctx.live(st.log);
+}
+
+function safeJson(v) {
+  try { return JSON.stringify(v); } catch (_) { return null; }
+}
+
+/** Modo debug: registra as variáveis ($vars) se o nó mexeu nelas. */
+function noteVars(entry, before, ctx) {
+  const after = safeJson(ctx.vars);
+  if (after !== before) entry.vars = trim(ctx.vars, 50000);
 }
 
 // ------------------------------------------------------------------ Loop
@@ -253,4 +327,4 @@ async function runLoop(node, input, st) {
   };
 }
 
-module.exports = { start, withLock, queueSize, MAX_DEPTH };
+module.exports = { start, withLock, queueSize, recordReply, recordIgnored, MAX_DEPTH };
